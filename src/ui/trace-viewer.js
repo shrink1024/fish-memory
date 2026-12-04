@@ -235,6 +235,7 @@ export function createTraceViewer(doc, store, { exportProblem } = {}) {
         if (!record) { reader.append(h('p', 'dwm-empty', '还没有收发记录。正常游玩或调用辅助模型后，可在这里查看；打开此页不会生成请求。')); return; }
         const title = h('h3', '', record.label || '模型请求'); reader.append(title);
         const meta = h('p', 'dwm-muted dwm-hint', `${record.source || '来源未确认'} · ${statusOf(record)} · ${time(record.startedAt)}`); reader.append(meta);
+        if (record.requestShapeChanged) reader.append(h('p', 'dwm-warning', '此请求发出前已被其他插件改写，实际发送的消息结构与鱼忆生成的不同。'));
         reader.append(h('p', 'dwm-muted dwm-hint', `${record.context?.character || '角色未记录'}${record.context?.chatId ? ` · ${record.context.chatId}` : ''}`));
         reader.append(h('p', 'dwm-muted dwm-hint', record.captureNote || (isBoundary(record) ? '辅助接口的提交与返回记录，不代表网络原始收发。' : '记录浏览器可观察到的发送与返回。酒馆服务端仍可能转换供应商协议。')));
         if (record.error) reader.append(h('p', 'dwm-error', record.error));
@@ -301,7 +302,7 @@ export function createTraceViewer(doc, store, { exportProblem } = {}) {
         listCount.textContent = `${count(filtered.length)} 条匹配记录`;
         for (const record of filtered.slice(0, listLimit)) {
             const b = button('', () => { selected = record.id; lastRecord = ''; reader.scrollTop = 0; refresh(); }, `record-${record.id}`); b.className += ' dwm-trace-record'; b.setAttribute('aria-pressed', String(record.id === selected));
-            b.append(h('strong', '', record.label || '模型请求'), h('span', 'dwm-muted', `${record.source || '来源未确认'} · ${statusOf(record)}`), h('small', 'dwm-muted', time(record.startedAt)));
+            b.append(h('strong', '', record.label || '模型请求'), h('span', 'dwm-muted', `${record.source || '来源未确认'}${record.requestShapeChanged ? ' · 已被改写' : ''} · ${statusOf(record)}`), h('small', 'dwm-muted', time(record.startedAt)));
             if (record.id === selected) b.classList.add('dwm-selected'); list.append(b);
         }
         if (filtered.length > listLimit) list.append(button('显示更多记录', () => { listLimit += 60; refresh(); }, 'more-records'));

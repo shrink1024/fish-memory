@@ -19,13 +19,53 @@ export function mountToolbarEntry(doc, bindEntry) {
     return button;
 }
 
-/** Recover when a host/theme mounts or replaces its toolbar after extension boot. */
-export function watchToolbarEntry(doc, bindEntry, Observer = doc.defaultView?.MutationObserver) {
-    let button = mountToolbarEntry(doc, bindEntry), stopped = false;
+/**
+ * The wand (extensions) menu beside the composer. Hosts and themes restyle the
+ * top bar in many ways, so this native list item is the entry that always works.
+ */
+export function mountWandEntry(doc, onOpen) {
+    const menu = doc.getElementById('extensionsMenu');
+    if (!menu || doc.getElementById('dwm-wand-entry')) return null;
+    const item = doc.createElement('div'); item.id = 'dwm-wand-entry';
+    item.className = 'list-group-item flex-container flexGap5 interactable'; item.tabIndex = 0;
+    item.title = '鱼忆｜动态世界书与记忆'; item.setAttribute('role', 'button'); item.setAttribute('aria-label', '打开鱼忆管理窗口');
+    const icon = doc.createElement('div'); icon.className = 'fa-solid fa-fish extensionsMenuExtensionButton';
+    const label = doc.createElement('span'); label.textContent = '鱼忆';
+    item.append(icon, label);
+    item.addEventListener('click', event => onOpen(event));
+    item.addEventListener('keydown', event => {
+        if (['Enter', ' '].includes(event.key) && !event.ctrlKey && !event.altKey && !event.metaKey) { event.preventDefault(); onOpen(event); }
+    });
+    menu.append(item);
+    return item;
+}
+
+/**
+ * Recover when a host/theme mounts or replaces its toolbar or wand menu after
+ * extension boot. The toolbar icon is optional (设置 → 常用); the wand entry is not.
+ */
+export function watchToolbarEntry(doc, bindEntry, Observer = doc.defaultView?.MutationObserver, { visible = () => true, onOpen = null } = {}) {
+    let button = null, stopped = false;
     const refresh = () => {
-        if (!stopped && !doc.getElementById('dwm-toolbar-entry')) button = mountToolbarEntry(doc, bindEntry);
+        if (stopped) return;
+        const present = doc.getElementById('dwm-toolbar-entry');
+        if (visible()) { if (!present) button = mountToolbarEntry(doc, bindEntry); }
+        else if (present) { present.remove(); button = null; }
+        if (onOpen && !doc.getElementById('dwm-wand-entry')) mountWandEntry(doc, onOpen);
     };
+    refresh();
     const observer = Observer ? new Observer(refresh) : null;
     if (doc.body) observer?.observe(doc.body, { childList: true, subtree: true });
-    return { refresh, destroy() { stopped = true; observer?.disconnect(); button?.parentNode?.remove(); } };
+    return { refresh, destroy() {
+        stopped = true; observer?.disconnect(); button?.parentNode?.remove();
+        doc.getElementById('dwm-toolbar-entry')?.remove(); doc.getElementById('dwm-wand-entry')?.remove();
+    } };
+}
+
+const ICON_KEY = 'dwm-toolbar-icon';
+/** Per-device preference, like the bubble dock. Storage may be unavailable. */
+export function toolbarIconPreference(storage) {
+    let shown = true;
+    try { shown = storage?.getItem(ICON_KEY) !== 'off'; } catch { /* default on */ }
+    return { get: () => shown, set(value) { shown = Boolean(value); try { storage?.setItem(ICON_KEY, shown ? 'on' : 'off'); } catch { /* keep in memory */ } } };
 }

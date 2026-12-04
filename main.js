@@ -1,4 +1,4 @@
-import { watchToolbarEntry } from './src/ui/toolbar-entry.js';
+import { watchToolbarEntry, toolbarIconPreference } from './src/ui/toolbar-entry.js';
 import { createPresetLibrary } from './src/adapters/preset-library.js';
 import { createSillyTavernHost } from './src/adapters/sillytavern.js';
 import { createSettingsPersistence, initialSettings } from './src/adapters/settings.js';
@@ -13,7 +13,7 @@ import { createFallbackDialog } from './src/ui/fallback-dialog.js';
 import { createRerollDialog } from './src/ui/reroll-dialog.js';
 
 // Loaded by index.js. Keep in step with manifest.json; test/version.test.js checks it.
-const PLUGIN_VERSION = '1.1.6';
+const PLUGIN_VERSION = '1.1.7';
 
 async function boot() {
     if (!globalThis.SillyTavern?.getContext || document.getElementById('dynamic-world-memory')) return;
@@ -75,7 +75,7 @@ async function boot() {
         openManager: () => manager.open(),
         stop: () => controller.requestStop?.(controller.uiStatus().activity?.id),
         isSelecting: () => controller.uiStatus().activity?.kind === 'select',
-        subscribe: listener => controller.subscribe(listener),
+        subscribe: listener => controller.subscribe(listener, {signalOnly:true}),
     });
     manager.body.append(mount);
     // “每次询问”：重新生成前问玩家沿用还是重新挑选。管理窗口收起时也要能显示，所以挂在页面上。
@@ -86,7 +86,10 @@ async function boot() {
     bindManagerEntry(openManager);
     drawer.append(title, extStatus, openManager);
     (document.querySelector('#extensions_settings2') ?? document.querySelector('#extensions_settings') ?? document.body).append(drawer);
-    const toolbarWatch = watchToolbarEntry(document, button => manager.bindEntry(button, { toggle: true }));
+    let iconStorage = null; try { iconStorage = globalThis.localStorage; } catch { /* storage blocked */ }
+    const toolbarIcon = toolbarIconPreference(iconStorage);
+    const toolbarWatch = watchToolbarEntry(document, button => manager.bindEntry(button, { toggle: true }), undefined,
+        { visible: () => toolbarIcon.get(), onOpen: event => manager.open(event) });
     const problems = createProblemExporter({ controller, context: () => {
         const live = SillyTavern.getContext();
         return { chatId: live.getCurrentChatId?.() ?? live.chatId ?? '', character: live.name2 ?? '', memoryChatId: host.snapshot().chatId,
@@ -94,7 +97,8 @@ async function boot() {
     } });
     const panel = mountPanel(mount, controller, { exportProblem: () => problems.export(),
         statusSlot: manager.statusSlot, titleSlot: manager.titleSlot,
-        appearance: { dock: () => manager.dock(), setDock: patch => manager.setDock(patch), setVariant: variant => manager.setVariant(variant) } });
+        appearance: { dock: () => manager.dock(), setDock: patch => manager.setDock(patch), setVariant: variant => manager.setVariant(variant),
+            toolbarIcon: () => toolbarIcon.get(), setToolbarIcon: value => { toolbarIcon.set(value); toolbarWatch.refresh(); } } });
     const renderManagerStatus = () => {
         const status = controller.uiStatus(), lazy = Boolean(status.lazy?.enabled), attention = lazy && status.enabled !== false && Boolean(status.lazy.attention);
         manager.render(status);
@@ -102,7 +106,7 @@ async function boot() {
         const state = document.createElement('b'); state.textContent = lazyShortStatus(status);
         extStatus.replaceChildren('超级懒人模式 · ', state);
     };
-    const unsubscribeManager = controller.subscribe(renderManagerStatus);
+    const unsubscribeManager = controller.subscribe(renderManagerStatus, {signalOnly:true});
     renderManagerStatus();
     globalThis.dwmFilterOutgoingHistory = (...args) => host.filterOutgoingHistory(...args);
     host.bindController(controller);
@@ -111,7 +115,7 @@ async function boot() {
     globalThis.DynamicWorldMemory = Object.freeze({ version: PLUGIN_VERSION, apiVersion: 1,
         setContext: input => controller.setContext(input), clearContext: owner => controller.clearContext(owner),
         readScope: scopeId => controller.readScope(scopeId), whenIdle: () => controller.whenIdle(), whenCommitted: () => controller.whenCommitted(),
-        ui: Object.freeze({ status: () => controller.uiStatus(), subscribe: fn => controller.subscribe(() => fn(controller.uiStatus())),
+        ui: Object.freeze({ status: () => controller.uiStatus(), subscribe: fn => controller.subscribe(() => fn(controller.uiStatus()), {signalOnly:true}),
             stop: id => controller.requestStop(id), open: () => showManager(), claimActivity: input => controller.claimActivity(input) }),
         // Optional source annotation: exact request matching, never an ambient "current agent".
         trace: Object.freeze({ begin: metadata => host.traceCapture.register(metadata), exportCurrent: () => problems.currentTraces() }),

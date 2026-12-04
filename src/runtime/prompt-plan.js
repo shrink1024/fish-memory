@@ -1,3 +1,4 @@
+import { passesSourceSwitch } from '../core/source-book.js';
 import { clone } from '../core/util.js';
 import { entryScope, scopeSummary, scopeInventory, normalizeScopeId, readableScopes, GLOBAL_SCOPE, alwaysSent } from '../core/state.js';
 import { frontRead } from '../core/views.js';
@@ -40,6 +41,6 @@ export function previewNarration(save, options) {
                 content: plan[key].replaceAll('<%', '<\u200b%'), condition: key === 'details' ? '仅含当前必选的自建资料；选材后可能追加' : '当前快照；为空则不注入' })),
             worldbookCandidates: plan.entries.filter(e => e.source && plan.selectedIds.includes(e.id)).map(e => ({ id: e.id, title: e.title,
                 content: e.segments.map(s => s.text).join(''), condition: '仅候选；原书原位置。模板或其他扩展已处理的正文可能保留原生结果' })),
-            disabledSourceEntries: plan.entries.filter(e => e.source && (e.source.metadata?.disable || !e.enabled)).map(e => ({ title: e.title, condition: '鱼忆不激活。若卡脚本自行读取原书投递，动态副本不会自动替换脚本材料。' })),
+            disabledSourceEntries: plan.entries.filter(e => e.source && (!passesSourceSwitch(e) || !e.enabled)).map(e => ({ title: e.title, condition: '鱼忆不激活。若卡脚本自行读取原书投递，动态副本不会自动替换脚本材料。' })),
         }, uncertainties: uncertainty };
 }

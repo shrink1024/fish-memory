@@ -1,6 +1,6 @@
 import { readStreamResponse } from '../agents/stream-response.js';
 import { throwIfAborted } from '../platform/abort.js';
-import { auxiliaryResponseLength, assertCompleteModelResponse, boundedResponseLength, modelApiError, requestMessages } from '../agents/client.js';
+import { auxiliaryResponseLength, assertCompleteModelResponse, boundedResponseLength, modelApiError, fetchAuxiliary, requestMessages } from '../agents/client.js';
 
 /** Dedicated auxiliary transport using ST's connection parameter builders only.
  * No generation/prompt events, macro expansion of source data, or reply cleanup. */
@@ -55,7 +55,7 @@ export async function generateAuxiliary({ params, context, script, openai, textg
     else delete data.n;
     if (templateStops.length) { data.stop = templateStops; data.stopping_strings = templateStops; }
     throwIfAborted(signal);
-    const response = await fetchImpl(url, { method: 'POST', headers: context.getRequestHeaders?.() ?? script.getRequestHeaders?.(),
+    const response = await fetchAuxiliary(fetchImpl, url, { method: 'POST', headers: context.getRequestHeaders?.() ?? script.getRequestHeaders?.(),
         body: JSON.stringify(data), signal });
     throwIfAborted(signal);
     if ([401, 403].includes(response.status)) throw modelApiError(null, response.status);
@@ -79,9 +79,10 @@ export async function generateAuxiliary({ params, context, script, openai, textg
             mapError: value => modelApiError(value, response.ok ? undefined : response.status) }) : await response.json(); }
     catch (error) {
         throwIfAborted(signal);
-        if (error?.dwmStreamFault) throw error;
+        if (error?.dwmStreamFault || error?.dwmFailureReason || error?.kind || error?.dwmBlocked) throw error;
         if (!response.ok) throw modelApiError(null, response.status);
-        throw new Error('酒馆辅助接口未返回有效的 JSON 响应，本次未采用。请检查收发记录与连接后重试。');
+        if (error instanceof TypeError) throw Object.assign(error, { dwmFailureReason: 'network' });
+        throw Object.assign(new Error('酒馆辅助接口未返回有效的 JSON 响应，本次未采用。请检查收发记录与连接后重试。'), { dwmFailureReason: 'format' });
     }
     throwIfAborted(signal);
     if (!response.ok || payload?.error) throw modelApiError(payload, response.ok ? undefined : response.status);

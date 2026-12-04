@@ -4,14 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Controller } from '../src/runtime/controller.js';
 import { assertCompleteModelResponse, blockedResponse, modelApiError } from '../src/agents/client.js';
-import { SCAN_REFUSAL_BUDGET } from '../src/agents/tasks.js';
 import { DEFERRED } from '../src/agents/prescan.js';
 import { sourceBookChanges } from '../src/core/source-book.js';
 
 const msg = (key, role = 'assistant', content = `${role} ${key}`) => ({ key, role, content, hidden: false, hiddenBy: null });
 const classify = input => ({ strategy: 's', entries: input.entries.map(entry => ({ id: entry.id, kind: 'fact', intro: `简介${entry.title}`, retrieveWhen: '相关时',
     segments: [{ id: 'body', writable: true }] })) });
-function fixture({ book, refuse }) {
+function fixture({ book, refuse, settings = {} }) {
     const state = { chatId: 'c', bookName: 'main', templateEnabled: true, generating: false, messages: [msg('m0')] };
     const db = new Map(), calls = [];
     const host = { snapshot: () => structuredClone(state), generationSnapshot: () => structuredClone(state), loadWorldbook: async () => structuredClone(book),
@@ -26,7 +25,7 @@ function fixture({ book, refuse }) {
         }
         return request.purpose === 'select' ? { ids: [] } : { operations: [] };
     } };
-    const controller = new Controller(host, { model, settings: { enabled: true, maintenanceEvery: 1 } });
+    const controller = new Controller(host, { model, settings: { enabled: true, maintenanceEvery: 1, ...settings } });
     return { calls, controller, book };
 }
 const refusing = predicate => ({ current: predicate });
@@ -53,31 +52,43 @@ test('a refusal is reported as the provider review, with only its reason code', 
     assert.doesNotThrow(() => assertCompleteModelResponse({ choices: [{ finish_reason: 'stop' }] }));
 });
 
-test('initialization narrows a refused batch and leaves only the refused entry unscanned', async () => {
-    const book = titles(8).map((comment, uid) => ({ uid, comment, content: `${comment}的设定。` }));
-    const f = fixture({ book, refuse: refusing(names => names.includes('条目5')) });
-    await f.controller.start(); await f.controller.initialize();
-    assert.equal(f.controller.store.state.initialized, true, 'the scan finishes instead of failing');
-    const refused = byTitle(f.controller, '条目5');
-    assert.equal(refused.status, DEFERRED); assert.equal(refused.scanBlocked, true); assert.equal(refused.enabled, false);
-    assert.ok(refused.segments.every(segment => !segment.writable), 'maintenance never writes an entry it could not scan');
-    for (const name of titles(8).filter(name => name !== '条目5')) {
-        const entry = byTitle(f.controller, name);
-        assert.equal(entry.status, 'confirmed'); assert.equal(entry.scanBlocked, undefined); assert.equal(entry.intro, `简介${name}`);
-    }
-    const scans = f.calls.filter(call => call.purpose === 'initialize');
-    assert.ok(scans.length <= 1 + 2 * Math.ceil(Math.log2(8)), `bisection stays logarithmic (${scans.length} scans)`);
-    assert.match(f.controller.status, /1 条被辅助接口的内容审核拒收，暂按原世界书发送/);
-    assert.deepEqual(sourceBookChanges(f.controller.store.state, book, []).pendingScan, [], 'a refused entry is not offered for the same scan again');
+for (const lazyMode of [false, true]) test(`D40: refusing one scan batch preserves its originals and completes later batches (lazy=${lazyMode})`, async () => {
+    const book = titles(26).map((comment, uid) => ({ uid, comment, content: comment, constant: uid === 0 }));
+    let refusingNow = true;
+    const f = fixture({book, settings:{lazyMode}, refuse:refusing(names => {
+        if (refusingNow && names.includes('条目5')) throw Object.assign(new Error('synthetic refusal'), {dwmResponseKind:'declined'});
+        return false;
+    })});
+    const c = f.controller;
+    await c.start();
+    if (lazyMode) await c.readinessChanged(); else await c.initialize();
+    assert.equal(c.store.state.initialized,true);
+    assert.deepEqual(f.calls.filter(x=>x.purpose==='initialize').map(x=>x.titles.length),[24,2]);
+    assert.equal(c.view().refusedScanEntries.length,24);
+    assert.equal(byTitle(c,'条目24').status,'confirmed');
+    assert.ok(byTitle(c,'条目0').scanBlocked);
+    assert.equal(byTitle(c,'条目0').source.metadata.constant,true);
+    if (lazyMode) await c.readinessChanged();
+    const start=f.calls.length, snapshot=c.store.state.revision;
+    const refused=await c.rescanRefusedEntries();
+    assert.equal(refused.refused.length,24);assert.equal(refused.scanned.length,0);
+    assert.equal(c.store.state.revision,snapshot);
+    assert.deepEqual(f.calls.slice(start).map(x=>x.titles.length),[24]);
+    refusingNow=false;
+    const recovered=await c.rescanRefusedEntries();
+    assert.equal(recovered.scanned.length,24);assert.deepEqual(recovered.refused,[]);
+    assert.deepEqual(c.view().refusedScanEntries,[]);
+    assert.equal(byTitle(c,'条目0').constant,true);assert.equal(byTitle(c,'条目0').tier,undefined);
+    assert.equal(byTitle(c,'条目0').enabled,true);assert.equal(byTitle(c,'条目1').constant,false);
+    if (lazyMode) await c.setLazyMode(false);
 });
 
-test('a provider that refuses every scan costs a bounded number of calls', async () => {
-    const book = titles(24).map((comment, uid) => ({ uid, comment, content: `${comment}的设定。` }));
+test('a provider content-filter response skips the entire original batch in one call', async () => {
+    const book = titles(24).map((comment, uid) => ({ uid, comment, content: comment }));
     const f = fixture({ book, refuse: refusing(() => true) });
     await f.controller.start(); await f.controller.initialize();
-    const scans = f.calls.filter(call => call.purpose === 'initialize').length;
-    assert.ok(scans <= 1 + 2 * SCAN_REFUSAL_BUDGET, `${scans} scans`);
-    assert.ok(Object.values(f.controller.store.state.data.entries).every(entry => entry.scanBlocked), 'all entries stay with the native book');
+    assert.equal(f.calls.filter(call => call.purpose === 'initialize').length,1);
+    assert.ok(Object.values(f.controller.store.state.data.entries).every(e => e.scanBlocked && e.status === DEFERRED && !e.enabled));
 });
 
 test('other scan errors still fail initialization, and a later tier change rescans a refused entry', async () => {
@@ -103,16 +114,15 @@ test('other scan errors still fail initialization, and a later tier change resca
     assert.equal(rescanned.status, 'confirmed'); assert.equal(rescanned.scanBlocked, undefined); assert.equal(rescanned.tier, 'onDemand');
 });
 
-test('batch tiers keep refused entries as they were and save the rest', async () => {
+test('batch tiers keep the entire refused batch at its previous tier', async () => {
     const book = titles(3).map((comment, uid) => ({ uid, comment, content: `${comment}的设定。`, disable: true }));
     let refuseNow = false;
     const f = fixture({ book, refuse: refusing(names => refuseNow && names.includes('条目2')) });
     await f.controller.start(); await f.controller.initialize();
     refuseNow = true;
     const ids = titles(3).map(name => byTitle(f.controller, name).id);
-    await f.controller.setEntryTiers(ids, 'onDemand');
-    assert.deepEqual(titles(3).map(name => byTitle(f.controller, name).tier), ['onDemand', 'onDemand', undefined]);
-    assert.match(f.controller.status, /已一次保存 2 条的档位；1 条被辅助接口的内容审核拒收，档位未变/);
+    await assert.rejects(f.controller.setEntryTiers(ids, 'onDemand'), /内容审核/);
+    assert.deepEqual(titles(3).map(name => byTitle(f.controller, name).tier), [undefined, undefined, undefined]);
     await assert.rejects(f.controller.setEntryTiers([byTitle(f.controller, '条目2').id], 'onDemand'), /内容审核/);
 });
 
@@ -149,4 +159,43 @@ test('review 10-29: a batch rescan that succeeds clears the refusal marker', asy
         assert.equal(entry.status, 'confirmed'); assert.equal(entry.tier, 'onDemand');
         assert.equal(entry.scanBlocked, undefined, 'no longer shown as refused and sent natively');
     }
+});
+
+test('D40 metadata sync never re-asks a blocked batch, and a source changed during retry cannot be committed',async()=>{
+    const book=titles(2).map((comment,uid)=>({uid,comment,content:comment}));
+    const mode=refusing(()=>true),f=fixture({book,refuse:mode}),c=f.controller;
+    await c.start();await c.initialize();
+    const before=f.calls.filter(x=>x.purpose==='initialize').length;
+    book[0].constant=true;book[0].content='新原书版本';
+    await c.syncSourceChanges();
+    assert.equal(f.calls.filter(x=>x.purpose==='initialize').length,before);
+    assert.equal(byTitle(c,'条目0').source.original,'新原书版本');
+    mode.current=()=>{book[0].content='请求期间的第三版';return false;};
+    const revision=c.store.state.revision;
+    await assert.rejects(c.rescanRefusedEntries(),/source-changed/);
+    assert.equal(c.store.state.revision,revision);
+    assert.equal(c.view().refusedScanEntries.length,2);
+});
+
+test('D40 one click saves accepted batches, retains the rest and leaves player and native switches intact',async()=>{
+    const book=titles(30).map((comment,uid)=>({uid,comment,content:comment,constant:uid===1}));
+    const mode=refusing(()=>true), f=fixture({book,refuse:mode}), c=f.controller;
+    await c.start();await c.initialize();
+    await c.manual({type:'tier',id:byTitle(c,'条目0').id,tier:'off'});
+    book[2].disable=true;
+    const progress=[...c.store.state.processed];
+    mode.current=names=>names.includes('条目29');
+    const result=await c.rescanRefusedEntries();
+    assert.equal(result.scanned.length,24);assert.equal(result.refused.length,6);
+    assert.deepEqual(result.skipped,[]);
+    assert.deepEqual(c.store.state.processed,progress);
+    await c.chatChanged();
+    assert.equal(byTitle(c,'条目0').tier,'off');assert.equal(byTitle(c,'条目0').enabled,false);
+    assert.equal(byTitle(c,'条目1').constant,true);assert.equal(byTitle(c,'条目2').enabled,false);
+    assert.equal(c.store.state.base.entries[byTitle(c,'条目1').id].scanBlocked,undefined);
+    assert.equal(c.view().refusedScanEntries.length,6);
+    mode.current=()=>{throw new TypeError('network offline')};
+    const revision=c.store.state.revision;
+    await assert.rejects(c.rescanRefusedEntries(),/offline/);
+    assert.equal(c.store.state.revision,revision);assert.equal(c.view().refusedScanEntries.length,6);
 });

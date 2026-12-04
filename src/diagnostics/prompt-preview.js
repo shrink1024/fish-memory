@@ -15,7 +15,7 @@ const AGENTS = {
 };
 
 function stage(agent, id, title, status, explanation, request, uncertainties = []) {
-    return { id, title, agent: { ...agent }, kind: 'request', status, explanation, system: request.system, input: request.input ?? null, uncertainties };
+    return { id, title, agent: { ...agent }, kind: 'request', status, explanation, system: request.system, input: request.input ?? null, ...(request.tail ? {tail:request.tail} : {}), uncertainties };
 }
 function guarded(save, compiledRules) {
     const copy = clone(save);

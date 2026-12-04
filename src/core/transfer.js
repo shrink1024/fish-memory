@@ -4,18 +4,23 @@ import { entryText, entryTier, entryScope, readableScopes, scopeSummary, scopeIn
 /** Portable ST worldbook, not a save dump: no journal, credentials or message IDs. */
 export function exportMemoryWorldbook(save) {
     invariant(save?.initialized, '请先完成初始化');
-    const scopes = readableScopes(save.data.scopeContext), entries = {};
+    const scopes = readableScopes(save.data.scopeContext), entries = {}, rows = {};
+    let nextUid = 0;
     const append = (metadata, title, content, { constant = true, disable = false } = {}) => {
-        const uid = Object.keys(entries).length;
+        const uid = nextUid++;
         entries[uid] = { key: [], keysecondary: [], selective: false, order: 100, position: 0, depth: 4,
             probability: 100, useProbability: false, ...clone(metadata ?? {}), uid, comment: title, content, constant, disable };
+        return uid;
     };
     for (const e of Object.values(save.data.entries)) {
         if (!scopes.has(entryScope(e))) continue;
         const tier = entryTier(e), metadata = clone(e.source?.metadata ?? {});
         // Fish-made entries have no native keys; on demand they would never fire in a plain chat.
         if (tier === 'onDemand' && !(Array.isArray(metadata.key) && metadata.key.some(key => String(key).trim()))) metadata.key = [e.title];
-        append(metadata, e.title, entryText(e), { constant: tier === 'constant', disable: tier === 'off' });
+        const uid = append(metadata, e.title, entryText(e), { constant: tier === 'constant', disable: tier === 'off' });
+        rows[uid] = { kind:e.kind, intro:e.intro, retrieveWhen:e.retrieveWhen, important:e.important,
+            segments:e.segments.map(s => ({length:s.text.length,writable:s.writable})),
+            ...(e.source ? {source:{book:e.source.book,uid:e.source.uid}} : {}) };
     }
     for (const scope of scopes) {
         const summary = scopeSummary(save.data, scope);
@@ -23,7 +28,7 @@ export function exportMemoryWorldbook(save) {
         const inventory = scopeInventory(save.data, scope);
         if (save.data.inventoryEnabled && inventory?.length) append({}, `鱼忆 · 玩家物品（${scope}）`, inventory.map(item => `${item.name}：${item.description}`).join('\n'));
     }
-    return { entries, fishMemoryExport: { format: 'fish-memory-worldbook', version: 1,
+    return { entries, fishMemoryExport: { format: 'fish-memory-worldbook', version: 1, rows,
         note: '动态条目、当前可读范围的故事脉络与物品。可导入酒馆世界书；不恢复旧聊天楼层、diff 或鱼忆处理进度。' } };
 }
 

@@ -5,7 +5,7 @@ export function lazyFailure(error) {
     if (error?.kind === 'capacity') return 'capacity';
     if (error?.dwmStorage) return 'storage';
     if (error?.kind === 'quota') return 'quota';
-    if (error?.dwmBlocked) return 'moderation';
+    if (error?.dwmBlocked || error?.dwmResponseKind === 'declined') return 'moderation';
     if (error?.dwmResponseInvalid || error?.dwmResponseKind || error?.dwmStreamFault && error.dwmStreamFault !== 'api'
         || /OutputLimit|IncompleteStream/.test(error?.name ?? '')) return 'output';
     if (error?.httpStatus >= 500 || error?.kind === 'timeout' || error?.name === 'TimeoutError'
@@ -48,19 +48,26 @@ export class LazyAutomation {
     }
     kick({event=false,force=false}={}) {
         this.bind();
-        if(!this.driver.enabled()){this.stop();return Promise.resolve();}
+        if(!this.driver.enabled()){this.stop();return Promise.resolve({executed:false,reason:'disabled'});}
+        if(force && this.running)return Promise.resolve({executed:false,reason:'busy'});
         if(this.running)return this.runEpoch!==this.epoch?this.running.then(()=>this.kick({event,force})):this.running;
         const epoch=this.epoch;this.runEpoch=epoch;
         const current=()=>this.epoch===epoch&&this.driver.enabled()&&this.driver.identity()===this.identity;
         this.running=Promise.resolve().then(async()=>{
-            if(!this.driver.idle())return;
+            const skipped = reason => ({executed:false,reason});
+            if(!this.driver.idle())return skipped('busy');
+            const retryTask = force ? this.state.attention?.task : null;
             if(this.state.attention?.reason==='storage'){
-                if(!force||!await this.save({attention:null}))return;
+                if(!force||!await this.save({attention:null}))return skipped('storage');
             }
-            const jobs=await this.driver.plan();if(!current()||!this.driver.idle())return;
+            const jobs=await this.driver.plan();
+            if(!current()) return skipped('context-changed');
+            if(!this.driver.idle()) return skipped('busy');
+            let outcome = skipped('no-work');
             const seen=new Set();
             for(const job of jobs){
                 if(!current()||!this.driver.idle()||seen.has(job.task))break;seen.add(job.task);
+                if (retryTask && retryTask !== job.task) continue;
                 const failure=this.state.failures?.[job.task];
                 const forced=force&&(!this.state.attention?.task||this.state.attention.task===job.task);
                 if(failure&&!forced){
@@ -73,8 +80,12 @@ export class LazyAutomation {
                 const attempt=(failure?.attempts??0)+1;
                 try {
                     const result=await this.driver.run(job);
-                    if(!current())return;
-                    if(result?.executed===false)continue;
+                    if(!current())return skipped('context-changed');
+                    if(result?.executed===false) {
+                        if (force) return {executed:false,reason:'task-deferred',task:job.task,detail:result.reason};
+                        continue;
+                    }
+                    outcome = {executed:true,task:job.task,outcome:'completed'};
                     const failures={...(this.state.failures??{})};delete failures[job.task];
                     const completion=result?.record===null?null:result?.record??{type:job.task,...job.fields};
                     const record=(Array.isArray(completion)?completion:completion?[completion]:[]).map(item=>{
@@ -82,9 +93,9 @@ export class LazyAutomation {
                         return failure?{type:'retry',attempt:attempt-1,ok:true,task:job.task,
                             ...(range?{floors:{from:range.from,to:range.to}}:{}),completion:item}:item;
                     });
-                    if(!await this.save({failures,attention:this.state.attention?.task===job.task?null:this.state.attention,updatedAt:new Date(this.now()).toISOString()},record))break;
+                    if(!await this.save({failures,attention:this.state.attention?.task===job.task?null:this.state.attention,updatedAt:new Date(this.now()).toISOString()},record))return {executed:true,task:job.task,outcome:'failed',reason:'storage'};
                 }catch(error){
-                    if(!current())return;
+                    if(!current())return skipped('context-changed');
                     const reason=lazyFailure(error),floors=error.dwmFloors;
                     const retryable=['connection','output'].includes(reason);
                     const nextRetryAt=retryable&&attempt<=this.delays.length?this.now()+this.delays[attempt-1]:null;
@@ -93,11 +104,13 @@ export class LazyAutomation {
                         ? {reason,task:job.task,at:new Date(this.now()).toISOString(),attempts:attempt-1,error:failure.error,...(floors?{floors:{from:floors.from,to:floors.to}}:{}),...(reason==='moderation'&&floors?.keys?.length?{canIgnore:true}:{}),...(reason==='capacity'?{percent:this.driver.capacity()}: {})} : null;
                     await this.save({failures:{...(this.state.failures??{}),[job.task]:failure},attention:attention??this.state.attention},
                         reason==='moderation'?{type:'moderation',from:floors?.from,to:floors?.to}:failure.attempts>1?{type:'retry',attempt:attempt-1,ok:false,task:job.task,floors:floors?{from:floors.from,to:floors.to}:undefined}:{type:'paused',reason});
+                    outcome = {executed:true,task:job.task,outcome:'failed',reason};
                     // Do not continue dependent work after one failed task.
                     break;
                 }finally{this.task=null;this.driver.notify();}
             }
-        }).catch(error=>{this.driver.diagnostic(error);}).finally(()=>{this.running=null;if(current())this.schedule();});
+            return outcome;
+        }).catch(error=>{this.driver.diagnostic(error);return {executed:false,reason:'scheduler-error'};}).finally(()=>{this.running=null;if(current())this.schedule();});
         return this.running;
     }
 }

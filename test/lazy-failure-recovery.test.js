@@ -108,3 +108,66 @@ test('failed ledger writes do not publish an uncommitted ignore or success recor
  runner.bind();await runner.save({ignored:['old','new']},{type:'ignored',from:2,to:2});
  assert.deepEqual(runner.state.ignored,['old']);assert.deepEqual(runner.state.recent,[]);assert.equal(runner.state.attention.reason,'storage');runner.stop();
 });
+
+test('manual lazy retry publishes why it did not start for each controller precondition', async()=>{
+    const f=await fixture(), c=f.make();
+    const reason=async expected=>{
+        const r=await c.lazyRetry();
+        assert.deepEqual(r,{executed:false,reason:expected});
+        assert.equal(c.view().lazy.retry.reason,expected);
+    };
+    await reason('chat-unavailable');
+    await c.start();await c.readinessChanged();
+    await reason('no-work');
+    c.settings.lazyMode=false;await reason('mode-off');c.settings.lazyMode=true;
+    c.settings.enabled=false;await reason('memory-off');c.settings.enabled=true;
+    f.live.bookName='other';await reason('source-rebound');f.live.bookName='b';
+    f.live.chatId='other';await reason('context-changed');f.live.chatId='recovery';
+    f.live.generating=true;await reason('busy');f.live.generating=false;
+    f.live.templateEnabled=false;await reason('template-unavailable');f.live.templateEnabled=true;
+    c.store.state.data.scopeContext={deferPost:true};await reason('scope-pending');c.store.state.data.scopeContext=null;
+    const prev=c.connectionMode;c.connectionMode='raw';f.host.auxiliaryReadiness=()=>({ready:false});
+    await reason('connection-unavailable');c.connectionMode=prev;
+    const messages=f.live.messages;f.live.messages=[];await reason('empty-history');f.live.messages=messages;
+    c.settings.maintenanceEvery=5;
+    f.live.messages.push({key:'m2',role:'assistant',content:'retained floor'});
+    await reason('interval');await c.setLazyMode(false);
+});
+
+test('manual scheduler reports storage, declined job and planning faults without losing details',async()=>{
+    const run=async(saved,overrides)=>{
+        const runner=new LazyAutomation({identity:()=>1,saved:()=>saved,enabled:()=>true,idle:()=>true,
+            plan:async()=>[{task:'maintain'}],run:async()=>({executed:true}),save:async()=>{},notify(){},capacity:()=>0,
+            errorText:()=>'',diagnostic(){},...overrides},{setTimer:()=>1,clearTimer(){}});
+        const result=await runner.kick({force:true});runner.stop();return result;
+    };
+    assert.equal((await run({}, {enabled:()=>false})).reason,'disabled');
+    assert.equal((await run({}, {idle:()=>false})).reason,'busy');
+    assert.equal((await run({attention:{reason:'storage'}}, {save:async()=>{throw Error('disk')}})).reason,'storage');
+    assert.equal((await run({}, {plan:async()=>{throw Error('bad plan')}})).reason,'scheduler-error');
+    const deferred=await run({}, {run:async()=>({executed:false,reason:'waiting for generation'})});
+    assert.deepEqual(deferred,{executed:false,reason:'task-deferred',task:'maintain',detail:'waiting for generation'});
+    const failed=await run({}, {run:async()=>{throw new TypeError('Failed to fetch')}});
+    assert.deepEqual(failed,{executed:true,task:'maintain',outcome:'failed',reason:'connection'});
+    let identity=1;
+    assert.equal((await run({}, {identity:()=>identity,plan:async()=>{identity++;return []}})).reason,'context-changed');
+});
+
+test('a player retry publishes progress before resolution and double click does not schedule a second attempt',async()=>{
+    const f=await fixture(), c=f.make();
+    f.handle(r=>{if(r.purpose==='initialize')throw Object.assign(Error('quota'),{kind:'quota'});});
+    await c.start();await c.readinessChanged();
+    let release;
+    f.handle(async r=>{if(r.purpose==='initialize')await new Promise(resolve=>{release=resolve});});
+    const before=f.calls.filter(x=>x.purpose==='initialize').length;
+    const retry=c.lazyRetry();
+    assert.equal(c.view().lazy.retry.state,'checking');
+    await until(()=>Boolean(release));
+    assert.deepEqual(c.view().lazy.retry,{state:'running',task:'init'});
+    assert.deepEqual(await c.lazyRetry(),{executed:false,reason:'busy'});
+    release();
+    assert.deepEqual(await retry,{executed:true,task:'init',outcome:'completed'});
+    assert.equal(c.view().lazy.retry.state,'completed');
+    assert.equal(f.calls.filter(x=>x.purpose==='initialize').length,before+1);
+    await c.setLazyMode(false);
+});

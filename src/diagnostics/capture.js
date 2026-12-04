@@ -1,4 +1,4 @@
-import { serializeAgentInput } from '../agents/client.js';
+import { serializeAgentInput, requestMessages } from '../agents/client.js';
 // Observes browser transport only. No generation, persistent storage or agent input.
 const HOST_ROUTES = new Set(['/api/backends/chat-completions/generate', '/api/backends/text-completions/generate', '/api/backends/kobold/generate', '/api/novelai/generate']);
 const TASKS = { initialize: '扫描世界书', strategy: '统合记忆策略', select: '前置选材', maintain: '后置维护', compact: '整理事件', preferences: '扫描预设应用' };
@@ -67,16 +67,29 @@ export function installCapture({ target = globalThis, store, context = () => ({}
     const original = target.fetch; const intents = new Set(), readers = new Set();
     let disposed = false;
     const change = (method, ...args) => safe(() => store[method](...args));
-    const register = ({ purpose, label, source = '鱼忆', system, input, automatic }) => {
+    const register = ({ purpose, label, source = '鱼忆', system, input, automatic, head, tail }) => {
         const intent = { label: label ?? TASKS[purpose] ?? purpose ?? '辅助调用', source, system: String(system ?? ''), input: typeof input === 'string' ? input : serializeAgentInput(input), recordIds: [], automatic };
+        if (purpose && source === '鱼忆') {
+            intent.wire = requestMessages({system:intent.system, input:intent.input, head, tail});
+            intent.literalInput = safe(() => JSON.stringify(JSON.parse(intent.input)), null);
+        }
         intents.add(intent);
         return { end: error => { intents.delete(intent); if (error) for (const id of intent.recordIds) change('update', id, { processingError: String(error.message ?? error).slice(0, 1000), processingOutcome: error.dwmYielded ? 'yielded' : error.dwmCancelled || error.wxlCancelled ? 'stopped' : error.name === 'AbortError' ? 'cancelled' : 'error' }); } };
     };
     const identify = request => {
         const texts = Array.isArray(request?.messages) ? request.messages.map(message => typeof message?.content === 'string' ? message.content : JSON.stringify(message?.content)).join('\n') : String(request?.prompt ?? '');
-        const matching = [...intents].filter(intent => intent.system && intent.input && texts.includes(intent.system) && texts.includes(intent.input));
-        return matching.length === 1 ? matching[0] : null;
+        const matching = [...intents].filter(intent => intent.system && intent.input && texts.includes(intent.system) && (texts.includes(intent.input) || intent.literalInput && texts.includes(intent.literalInput)));
+        if (matching.length !== 1) return null;
+        const intent = matching[0];
+        if (!intent.wire || !Array.isArray(request?.messages)) return intent;
+        const same = request.messages.length === intent.wire.length && intent.wire.every((message,index) =>
+            request.messages[index].role === message.role && request.messages[index].content === message.content);
+        return same ? intent : {...intent, requestShapeChanged:true};
     };
+    const note = (route, intent) => [
+        route.transport === 'browser-st' ? '浏览器与酒馆之间的收发原文；酒馆服务端可能继续转换供应商协议。' : '浏览器直接发出的模型请求。',
+        ...(intent?.requestShapeChanged ? ['请求的消息结构已被改写。'] : []),
+    ].join(' ');
     const matchedProvenance = request => {
         const texts = Array.isArray(request?.messages) ? request.messages.map(message => typeof message?.content === 'string' ? message.content : '').join('\n') : String(request?.prompt ?? '');
         return safe(provenance, []).filter(item => typeof item?.text === 'string' && item.text.length > 8 && texts.includes(item.text));
@@ -121,8 +134,8 @@ export function installCapture({ target = globalThis, store, context = () => ({}
         if (route.transport === 'browser-api' && request && !request.messages && !request.input && !request.prompt) return original.apply(this, arguments);
         intent = safe(() => identify(request));
         id = change('start', { ...route, request, context: safe(context, {}), provenance: safe(() => matchedProvenance(request), []),
-            ...(intent?.automatic?{automatic:intent.automatic}:{}), source: intent?.source ?? '来源未确认', label: intent?.label ?? externalLabel(request?.type), kind: request?.type ?? 'unknown',
-            captureNote: route.transport === 'browser-st' ? '浏览器与酒馆之间的收发原文；酒馆服务端可能继续转换供应商协议。' : '浏览器直接发出的模型请求。' });
+            ...(intent?.requestShapeChanged ? { requestShapeChanged: true } : {}), ...(intent?.automatic?{automatic:intent.automatic}:{}), source: intent?.source ?? '来源未确认', label: intent?.label ?? externalLabel(request?.type), kind: request?.type ?? 'unknown',
+            captureNote: note(route, intent) });
         if (intent && id) intent.recordIds.push(id);
         if (request === null && input?.clone) {
             safe(() => (async () => {
@@ -143,7 +156,7 @@ export function installCapture({ target = globalThis, store, context = () => ({}
                 const body = safe(() => JSON.parse(text), { captureError: '请求体不是有效 JSON，未记录未解析配置。' });
                 const match = safe(() => identify(body));
                 if (match && id) match.recordIds.push(id);
-                change('update', id, { request: body, provenance: safe(() => matchedProvenance(body), []), ...(match ? { label: match.label, source: match.source, ...(match.automatic?{automatic:match.automatic}:{}) } : {}) });
+                change('update', id, { request: body, provenance: safe(() => matchedProvenance(body), []), ...(match ? { label: match.label, source: match.source, ...(match.requestShapeChanged ? { requestShapeChanged:true, captureNote:note(route, match) } : {}), ...(match.automatic?{automatic:match.automatic}:{}) } : {}) });
             })().catch(() => change('update', id, { captureNote: '无法读取请求体；响应仍会记录。' })));
         }
         let operation;

@@ -50,7 +50,7 @@ test('executing all five tasks uses the same projections as the request factorie
     const entries = rawEntries.map(raw => makeSourceEntry('main', raw));
     const calls = [];
     const client = { complete: async request => {
-        calls.push(structuredClone({ purpose: request.purpose, system: request.system, input: request.input }));
+        calls.push(structuredClone({ purpose: request.purpose, system: request.system, input: request.input, ...(request.tail?{tail:request.tail}:{}) }));
         if (request.purpose === 'initialize') return { entries: request.input.entries.map(entry => ({ id: entry.id, kind: 'fact', intro: entry.title, segments: [{ id: 'body', text: entry.content, writable: true }] })) };
         if (request.purpose === 'strategy') return { strategy: '合并策略' };
         if (request.purpose === 'select') return { ids: [] };

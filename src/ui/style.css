@@ -448,6 +448,14 @@
 .dwm-panel .dwm-lazy-card p { margin: 0 0 8px; line-height: 1.7; }
 .dwm-lazy-card .dwm-row { margin: 4px 0 0; }
 .dwm-panel .dwm-lazy-card .dwm-lazy-fine { margin: 10px 0 0; color: var(--dwm-muted); font-size: 12px; }
+.dwm-panel .dwm-lazy-retry { margin: 8px 0 0; font-size: 13px; color: var(--dwm-muted); }
+.dwm-panel .dwm-lazy-retry-warn { color: var(--dwm-warn); }
+.dwm-panel .dwm-lazy-retry-ok { color: var(--dwm-accent); }
+.dwm-lazy-card + .dwm-lazy-card { margin-top: 10px; }
+.dwm-plain-list { margin: 6px 0 0; padding-left: 18px; font-size: 12px; line-height: 1.7; max-height: 180px; overflow: auto; }
+.dwm-reuse { margin-top: 16px; text-align: left; }
+.dwm-book-item[aria-pressed="true"] { border-color: var(--dwm-accent); background: var(--dwm-accent-soft); }
+.dwm-panel .dwm-reuse h4 { margin: 0 0 4px; font-size: 14px; }
 .dwm-panel .dwm-lazy-section h4 { margin: 0 0 6px; }
 .dwm-lazy-log { margin: 0; padding: 0; list-style: none; border: 1px solid var(--dwm-line); border-radius: var(--dwm-radius); background: var(--dwm-surface); }
 .dwm-lazy-log li { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 2px 10px; padding: 8px 12px; border-bottom: 1px solid var(--dwm-line); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }

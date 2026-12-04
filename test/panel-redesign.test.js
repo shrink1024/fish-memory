@@ -128,7 +128,8 @@ test('an error offers the problem export, and a refused entry says why it is uns
     f.panel.render();
     f.focus('entry-e').click();
     assert.match(f.root.textContent, /戊未扫描/, 'the row is marked');
-    assert.match(f.root.textContent, /辅助接口拒收，未扫描/);
+    assert.match(f.root.textContent, /辅助模型拒绝扫描/);
+    assert.match(f.root.textContent, /来源：按原世界书发送（未扫描）/);
     assert.match(f.root.textContent, /酒馆仍按原世界书的设置发送/);
     f.focus('error-export-problem').click(); await tick();
     assert.equal(exported, 1, 'the error box starts the same export as the 收发 page');

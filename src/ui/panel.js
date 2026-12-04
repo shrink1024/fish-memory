@@ -5,10 +5,11 @@ import { createTraceViewer } from './trace-viewer.js';
 import { createPromptPreview } from './prompt-preview.js';
 import { createActivityIndicator } from './activity.js';
 import { DEFAULT_SETTINGS, MAINTENANCE_EVERY_MAX, templateHint, entryTier, gatedTier } from '../core/state.js';
-import { lazyAttention, lazyHeadline, lazyRecord, lazyClock } from './lazy-copy.js';
+import { lazyAttention, lazyHeadline, lazyRecord, lazyClock, lazyRetryNote } from './lazy-copy.js';
 
 const TIERS = [['constant', '常驻', '每轮都发送'], ['onDemand', '按需', '发送前由鱼忆判断要不要发'], ['off', '关闭', '不发送，后台也不再更新']];
 const TIER_NAMES = Object.fromEntries(TIERS.map(([id, name]) => [id, name]));
+const TOAST_MS = 4500; // matches the dwm-toast animation in style.css
 const KIND_NAMES = { fact: '设定', rule: '规则', npc: '人物', npc_pool: '路人', event: '事件', inventory: '物品' };
 const TASK_NAMES = { initialize: '扫描世界书', strategy: '统合记忆策略', maintain: '后台整理', select: '发送前选材', compact: '整理事件', preferences: '扫描预设', sourceMerge: '合并原书更新' };
 const REASONS = { 'extra-book': '从其他世界书加入', maintenance: '后台整理', compact: '整理记忆', compaction: '整理记忆', 'source-sync': '同步原书', 'inventory-catchup': '补记物品',
@@ -16,7 +17,8 @@ const REASONS = { 'extra-book': '从其他世界书加入', maintenance: '后台
     tier: '调整档位', tiers: '批量调整档位', 'tier-reset': '恢复扫描档位', 'import-memory': '导入旧总结',
     'restore-entry': '复原', 'source-held-resolve': '处理原书新版本', 'entry-delete': '删除资料', 'entry-merge': '合并资料', 'entry-condense': '精简资料',
     'entry-undo': '撤销', 'automatic-merge': '整理记忆 · 自动合并', 'rollback-remove': '删楼回退',
-    'summary-edit': '修改故事脉络', 'summary-edit-undo': '撤销脉络修改' };
+    'summary-edit': '修改故事脉络', 'summary-edit-undo': '撤销脉络修改',
+    'database-exports-excluded': '排除数据库插件条目', 'database-exports-restored': '恢复数据库插件条目' };
 // Rejected records keep the old text; they explain why one change was not applied.
 const REJECTED = { 'patch-not-found': '要修改的原句在正文中找不到', 'patch-ambiguous': '要修改的原句在正文中出现了多次，无法确定位置',
     'patch-overlap': '与同一次整理的另一处修改范围重叠', 'patch-duplicate-update': '同一次整理重复修改了这条资料', 'patch-protected': '要修改的部分受保护',
@@ -46,6 +48,59 @@ const ISSUES = {
     dwmHeaderIssue: { limit: '自定义请求头最多 20 条。', name: '请求头名称无效，或者是浏览器自行管理的名称（如 Host、Cookie、Origin）。', duplicate: '请求头名称重复了。',
         missing: '有请求头没有填写值，也没有可以沿用的已保存值。', value: '请求头的值含有换行或非法字符，或者超过 16384 个字符。' },
 };
+// 辅助请求失败的原因（D31 提供 kind，HTTP 状态码沿用 errorInfo.status）。说明放在原始报错之前，帮助玩家判断该换模型、换接口还是稍后重试。
+const AUX_FAILURES = {
+    refused: '辅助模型拒绝处理本批内容，结果未采用。重试通常仍会被拒绝，可更换辅助模型后重试。',
+    unreachable: '浏览器无法连接辅助接口地址，请求未能发出。请检查地址是否完整正确；部分接口不允许浏览器直接访问，可改用“沿用酒馆连接”。',
+    overloaded: '辅助接口暂时不可用（服务器繁忙），结果未采用。请稍后重试，或更换接口。',
+    'rate-limited': '辅助接口请求过于频繁，已被限流，结果未采用。请稍后重试，或在“设置 → 高级”中调低“扫描并发数”。',
+    network: '网络连接中断，结果未采用。请检查网络后重试。',
+    incomplete: '辅助模型的输出未完整返回，结果未采用。请在收发记录中核对；若输出被截断，可在“设置 → 高级”中调低“每次整理最多读多少字”后重试。',
+    format: '辅助模型未按要求的格式返回结果，结果未采用。请重试；若仍失败，请检查辅助模型是否支持按要求返回 JSON。',
+};
+// 存档未确认的原因（D34 errorInfo.storageReason）。
+const STORAGE_REASONS = {
+    'unconfirmed-write': '酒馆未确认本次保存，记忆未更新，已有资料保留。请确认酒馆仍在运行、聊天可以正常保存后重试。',
+    'readback-unavailable': '保存后未能读回聊天进行核对，记忆未更新，已有资料保留。请确认酒馆仍在运行后重试。',
+    'readback-mismatch': '保存后读回的聊天与本次提交不一致，记忆未更新。请重新载入聊天，核对本存档后再重试。',
+    'live-chat-changing': '其他插件或工具仍在修改当前聊天，本次保存未能确认，记忆未更新。请待其完成后重新载入聊天，再重试。',
+    'tt-cold-reader-unavailable': '当前 TT 版本无法读取尚未载入的候选回复，为避免丢失内容，本次未保存，存档保持不变。请将 TT 更新至 2.3.0 或以上版本后重试。',
+};
+// 沿用鱼忆导出的世界书（D38）。后台以 export-reuse:<code> 报错。
+const REUSE_ISSUES = {
+    'invalid-json': '文件无法解析，请选择鱼忆“导出世界书”生成的 JSON 文件。',
+    'not-fish-export': '这本世界书不是鱼忆导出的世界书，无法直接沿用。可点击“开始初始化”扫描建立记忆。',
+    'unsupported-version': '这份导出文件来自更新版本的鱼忆，请先将鱼忆更新到最新版本。',
+    'requires-new-chat': '只有尚未建立记忆的聊天可以沿用。已建立记忆的聊天，可在“资料 → ⋯ → 从其他世界书加入条目”中加入。',
+    busy: '其他任务正在进行，请待其完成或停止后再沿用。',
+    'source-changed': '世界书在读取期间有变化，请重新选择。',
+    'save-changed': '聊天或角色在读取期间有变化，请重新选择。',
+};
+const reuseFailure = error => {
+    const code = /^export-reuse:(.+)$/.exec(error?.message ?? '')?.[1];
+    return code ? new Error(REUSE_ISSUES[code] ?? '导出文件的内容不完整或已损坏，未能沿用。请重新导出后再试。') : error;
+};
+const REFUSED_ISSUES = {
+    busy: '其他任务正在进行，请待其完成或停止后再重新扫描。',
+    changed: '聊天、连接或预设在扫描期间有变化，原资料已保留，请重新扫描。',
+    'source-changed': '原世界书在扫描期间有变化，原资料已保留，请重新扫描。',
+};
+const refusedFailure = error => {
+    const code = /^refused-scan:(.+)$/.exec(error?.message ?? '')?.[1];
+    return code ? new Error(REFUSED_ISSUES[code] ?? '重新扫描未完成，原资料已保留，请稍后再试。') : error;
+};
+/** D40: summary of a manual rescan of entries the auxiliary model refused. */
+export function refusedRescanSummary(result) {
+    const scanned = result?.scanned?.length ?? 0, refused = result?.refused?.length ?? 0, skipped = result?.skipped?.length ?? 0;
+    if (!scanned && !refused && !skipped) return '没有需要重新扫描的条目。';
+    const parts = [];
+    if (scanned) parts.push(`${scanned} 条已扫描完成`);
+    if (refused) parts.push(`${refused} 条仍被拒绝，可更换辅助模型或预设后再试`);
+    if (skipped) parts.push(`${skipped} 条已跳过（原世界书已变化或条目已有改动）`);
+    return `${parts.join('；')}。`;
+}
+const auxFailureText = info => AUX_FAILURES[info.kind]
+    ?? (info.status === 429 ? AUX_FAILURES['rate-limited'] : [502, 503, 504, 529].includes(info.status) ? AUX_FAILURES.overloaded : '');
 const issueText = error => { for (const [field, table] of Object.entries(ISSUES)) if (error?.[field]) return table[error[field]] ?? ''; return ''; };
 const display = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
 const timeOf = value => {
@@ -80,14 +135,16 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     // Author `gate` entries: the scan's important flag alone does not make them constant.
     let heldIds = new Set(), heldSources = new Map(), heldChoice = null;
     let gateIds = new Set(), alwaysRuleIds = new Set(), overviewFilter = '', currentBook = '';
-    const sourceOf = e => e.tier ? 'manual' : alwaysRuleIds.has(e.id) ? 'rule' : e.constant ? 'book' : e.important && tierOf(e) === 'constant' ? 'scan' : !e.enabled ? 'off' : 'default';
-    const sourceNames = { manual: '手动设定', rule: '作者规则', book: '原书蓝灯', scan: '扫描判为重要', off: '原书关闭', default: '扫描默认' };
+    const sourceOf = e => e.tier ? 'manual' : alwaysRuleIds.has(e.id) ? 'rule' : e.constant ? 'book' : e.important && tierOf(e) === 'constant' ? 'scan' : e.scanBlocked ? 'refused' : !e.enabled ? 'off' : 'default';
+    const sourceNames = { manual: '手动设定', rule: '作者规则', book: '原书蓝灯', scan: '扫描判为重要', off: '原书关闭', refused: '按原世界书发送（未扫描）', default: '扫描默认' };
     const matchesOverview = e => !overviewFilter || overviewFilter === 'review' ? !overviewFilter || e.needsReview : overviewFilter === 'protected' ? protection(e) !== 'none' : overviewFilter === 'recent-additions' ? recentlyAdded.has(e.id) : overviewFilter === 'external' ? e.source && e.source.book !== currentBook : sourceOf(e) === overviewFilter;
     const tierOf = entry => gateIds.has(entry.id) ? gatedTier(entry) : entryTier(entry);
     let restoreId = null, restoreTier = true, lastDialog = null, dialogReturnKey = null, lastPressedKey = null;
     let detailView = 'content', editing = false, mobileDetail = false, visibleCount = 120;
+    let toastText = '', toastAt = 0;
     let localError = '', notice = '', busy = false, destroyed = false, cancelRequested = false, composing = false, queuedRender = false;
     let extraDraft = null, extraSearch = '', recentlyAdded = new Set();
+    let reuseDraft = null, retryAsked = false;
     let connectionDownload = null;
     let transferDraft = null, transferBook = '', transferSource = 'book', transferDownload = null;
     // 1.1.4: deleting own entries, and model proposals that the player confirms before saving.
@@ -108,6 +165,8 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     let lazyIntroDismissed = (() => { try { return storage?.getItem('dwm.lazy-intro-dismissed.v1') === '1'; } catch { return false; } })();
     let lazyDownload = null, pendingFocusKey = null;
     const clearLazyDownload = () => { if (lazyDownload) { lazyDownload.api.revokeObjectURL(lazyDownload.url); lazyDownload = null; } };
+    let databaseNoticeDismissed = (() => { try { return storage?.getItem('dwm.database-notice-dismissed.v1') === '1'; } catch { return false; } })();
+    const dismissDatabaseNotice = () => { databaseNoticeDismissed = true; try { storage?.setItem('dwm.database-notice-dismissed.v1', '1'); } catch { /* The notice simply returns next load. */ } };
     const dismissLazyIntro = () => { lazyIntroDismissed = true; try { storage?.setItem('dwm.lazy-intro-dismissed.v1', '1'); } catch { /* The note simply returns next load. */ } };
 
     /* ---------- builders ---------- */
@@ -238,7 +297,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     }
     function progressText(progress) {
         if (typeof progress === 'string') return progress;
-        const stage = typeof progress?.stage === 'string' ? progress.stage : '正在处理';
+        const stage = progress?.stage === 'export-reuse' ? '沿用旧聊天的记忆' : progress?.stage === 'refused-scan' ? '重新扫描未扫描的条目' : typeof progress?.stage === 'string' ? progress.stage : '正在处理';
         const done = Number(progress?.done), total = Number(progress?.total);
         return Number.isFinite(done) && Number.isFinite(total) && total > 0 ? `${stage} · ${Math.max(0, done)} / ${total}` : stage;
     }
@@ -299,7 +358,16 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             shell.append(renderLazy(view));
         } else renderWorkspace(shell, view);
         if (dialog) shell.append(renderDialog(view));
-        if (notice) { const toast = h('div', 'dwm-toast', notice); toast.setAttribute('role', 'status'); shell.append(toast); }
+        // A toast plays once. Every render rebuilds the shell, so resume the animation
+        // where it was instead of replaying it, and drop the notice once it has faded.
+        if (notice !== toastText) { toastText = notice; toastAt = Date.now(); }
+        const toastAge = Date.now() - toastAt;
+        if (notice && toastAge >= TOAST_MS) { notice = ''; toastText = ''; }
+        if (notice) {
+            const toast = h('div', 'dwm-toast', notice); toast.setAttribute('role', 'status');
+            if (toastAge > 0) { toast.style?.setProperty?.('animation-delay', `-${toastAge}ms`); toast.removeAttribute?.('role'); }
+            shell.append(toast);
+        }
         root.append(shell); container.replaceChildren(root); restoreInteraction(interaction);
         if (dialog && dialog !== lastDialog) {
             dialogReturnKey = interaction?.key ?? lastPressedKey ?? null;
@@ -336,8 +404,16 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (view.activity) shell.append(activityIndicator.element);
         if (view.task && (view.activity || view.task.phase === 'failed')) {
             const strip = h('div', 'dwm-banner'); strip.setAttribute('role', 'status');
-            const phase = ({ send: '发送请求', recv: '接收响应', check: '校验结果', save: '保存结果', failed: '响应未完成，结果未采用' })[view.task.phase];
-            strip.append(h('strong', '', `流式响应 · ${phase ?? '处理中'}`), h('span', 'dwm-muted', ` · 已接收 ${countOf(view.task.chars ?? 0)} 字符`));
+            const task = view.task, chars = task.chars ?? 0, reasoning = task.reasoningChars ?? 0;
+            // Reasoning models may stream nothing but thoughts for minutes on long saves.
+            // “已接收 0 字符” then reads as a dead request and players stop it.
+            const thinking = task.phase === 'recv' && !chars && reasoning > 0;
+            const phase = task.phase === 'failed' ? (task.stopped ? '已停止，结果未采用' : '响应未完成，结果未采用')
+                : thinking ? '模型思考中' : ({ send: '发送请求', recv: '接收响应', check: '校验结果', save: '保存结果' })[task.phase];
+            const count = thinking ? `已接收思考内容 ${countOf(reasoning)} 字符` : chars || task.phase === 'recv' ? `已接收 ${countOf(chars)} 字符` : '';
+            strip.append(h('strong', '', `流式响应 · ${phase ?? '处理中'}`));
+            if (count) strip.append(h('span', 'dwm-muted', ` · ${count}`));
+            if (thinking) strip.append(h('span', 'dwm-muted', ' · 输入较长时，模型需要较长时间读取和思考，请勿中途停止'));
             shell.append(strip);
         }
         shell.append(renderFeedback(view));
@@ -384,11 +460,16 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
                 button('不再提示', () => { dismissLazyIntro(); pendingFocusKey = `tab-${tab}`; render(); }, { ghost: true, navigation: true, key: 'lazy-intro-dismiss' })));
             feedback.append(box);
         }
+        const refusedNotice = renderRefusedNotice(view);
+        if (refusedNotice) feedback.append(refusedNotice);
+        const databaseNotice = renderDatabaseNotice(view);
+        if (databaseNotice) feedback.append(databaseNotice);
         if (view.error) {
             const info = view.errorInfo ?? {};
             const explain = info.kind === 'storage-version' && info.storageFormat === 'reverted-dev2-source-layers'
                 ? '这份存档由测试版 1.1.5-dev.2 写入，该存档格式已在后续版本撤回，当前版本无法读取。为避免覆盖原有数据，鱼忆已暂停处理这个聊天。请恢复使用 dev.2 之前导出的聊天备份。'
-                : info.action === 'rollback' ? '删除或切换楼层后，鱼忆未能保存回退后的记忆。为避免发送已删除楼层的内容，下次发送前会再次回退，回退完成前不注入记忆。请确认酒馆仍在运行、聊天可以正常保存。' : '';
+                : info.action === 'rollback' ? '删除或切换楼层后，鱼忆未能保存回退后的记忆。为避免发送已删除楼层的内容，下次发送前会再次回退，回退完成前不注入记忆。请确认酒馆仍在运行、聊天可以正常保存。'
+                : STORAGE_REASONS[info.storageReason] ?? auxFailureText(info);
             const error = details(`任务未完成：${view.status || '需要处理'}`, 'task-error', 'dwm-disclosure dwm-error-box');
             if (explain) error.append(h('p', '', explain));
             error.append(prose(view.error));
@@ -459,6 +540,52 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         return feedback;
     }
 
+    let refusedNoticeHidden = '';
+    function rescanRefused() {
+        background(async () => {
+            let result;
+            try { result = await controller.rescanRefusedEntries(); } catch (error) { throw refusedFailure(error); }
+            if (!destroyed) { notice = refusedRescanSummary(result); render(); }
+            return result;
+        });
+    }
+    /** D40: entries the auxiliary model refused to scan; sent as the original book until rescanned. */
+    function renderRefusedNotice(view, lazy = false) {
+        const rows = view.refusedScanEntries ?? [], count = rows.length;
+        if (!count || typeof controller.rescanRefusedEntries !== 'function' || refusedNoticeHidden === `${view.chatId ?? ''}:${count}`) return null;
+        const box = h(lazy ? 'section' : 'div', lazy ? 'dwm-lazy-card' : 'dwm-banner dwm-banner-warn');
+        box.append(h('p', '', `有 ${count} 条条目被辅助模型拒绝扫描。鱼忆未接管这些条目，酒馆仍按原世界书的设置发送。可更换辅助模型或预设后重新扫描。`));
+        const list = details(`查看这 ${count} 条`, 'refused-candidates', 'dwm-disclosure');
+        const items = h('ul', 'dwm-plain-list');
+        for (const item of rows.slice(0, 50)) items.append(h('li', '', item.title || String(item.uid)));
+        if (count > 50) items.append(h('li', 'dwm-muted', `另有 ${count - 50} 条`));
+        list.append(items); box.append(list);
+        box.append(row(button(`重新扫描这 ${count} 条`, rescanRefused, { primary: true, key: 'refused-rescan', disabled: Boolean(view.activity) }),
+            button('暂不处理', () => { refusedNoticeHidden = `${view.chatId ?? ''}:${count}`; render(); }, { ghost: true, navigation: true, key: 'refused-hide' })));
+        box.append(h('p', lazy ? 'dwm-lazy-fine' : 'dwm-muted dwm-hint', '重新扫描使用当前的辅助连接与预设，只处理这些条目，不改动原世界书。'));
+        return box;
+    }
+    function retryLazy() {
+        retryAsked = true; pendingFocusKey = 'lazy-hero';
+        background(() => controller.lazyRetry());
+    }
+    /** D32: rows exported by database plugins (TavernDB-ACU-…) found in the main worldbook. */
+    function renderDatabaseNotice(view, lazy = false) {
+        const info = view.databaseExports, count = info?.candidates?.length ?? 0;
+        if (!count || info.excluded || databaseNoticeDismissed || typeof controller.setDatabaseExportExclusion !== 'function') return null;
+        const box = h(lazy ? 'section' : 'div', lazy ? 'dwm-lazy-card' : 'dwm-banner');
+        box.append(h('p', '', `主世界书中有 ${count} 条数据库插件导出的条目。这类条目由数据库插件自行维护，再交给鱼忆会被重复扫描和发送，延长辅助请求的耗时并增加花费。`));
+        const list = details(`查看这 ${count} 条`, 'database-candidates', 'dwm-disclosure');
+        const items = h('ul', 'dwm-plain-list');
+        for (const row of info.candidates.slice(0, 50)) items.append(h('li', '', row.title));
+        if (count > 50) items.append(h('li', 'dwm-muted', `另有 ${count - 50} 条`));
+        list.append(items); box.append(list);
+        box.append(row(button('排除这些条目', () => call(() => controller.setDatabaseExportExclusion(true), lazy ? '已排除。如需撤回，可切换到高级模式，在“设置 → 常用”中关闭“排除数据库插件导出的条目”。' : '已排除。如需撤回，可在“设置 → 常用”中关闭“排除数据库插件导出的条目”。'), { primary: true, key: 'database-exclude', disabled: Boolean(view.activity) }),
+            button('不再提示', () => { dismissDatabaseNotice(); render(); }, { ghost: true, navigation: true, key: 'database-dismiss' })));
+        box.append(h('p', lazy ? 'dwm-lazy-fine' : 'dwm-muted dwm-hint', '排除后不再扫描和发送这些条目，原世界书不变，可随时撤回。'));
+        return box;
+    }
+
     /* ---------- 超级懒人模式 ---------- */
     // One question only: is 鱼忆 fine right now. Everything else lives in 高级模式.
     function renderLazy(view) {
@@ -471,7 +598,10 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         copy.append(title, h('p', '', head.sub));
         if (head.action === 'enable') copy.append(button('打开鱼忆', () => call(() => controller.updateSettings({ enabled: true }), '鱼忆已打开'), { key: 'lazy-enable-plugin' }));
         if (head.action === 'save-enable') copy.append(button('启用', () => call(() => controller.setSaveEnabled(true)), { key: 'lazy-enable-save' }));
-        if (head.action === 'resume') copy.append(button('继续', () => { pendingFocusKey = 'lazy-hero'; background(() => controller.lazyRetry()); }, { primary: true, key: 'lazy-resume', disabled: Boolean(view.activity) }));
+        if (head.action === 'resume') copy.append(button('继续', retryLazy, { primary: true, key: 'lazy-resume', disabled: Boolean(view.activity) }));
+        if (head.action === 'retry-now') copy.append(button('立即重试', retryLazy, { key: 'lazy-retry-now', disabled: Boolean(view.activity) || view.lazy.retry?.state === 'checking' }));
+        const retryNote = retryAsked ? lazyRetryNote(view.lazy.retry) : null;
+        if (retryNote) { const note = h('p', `dwm-lazy-retry dwm-lazy-retry-${retryNote.tone}`, retryNote.text); note.setAttribute('role', 'status'); copy.append(note); }
         hero.append(icon, copy); page.append(hero);
         if (Number.isFinite(head.progress)) {
             const percent = Math.round(head.progress * 100), bar = h('div', 'dwm-lazy-bar'), fill = h('i');
@@ -485,7 +615,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (attention) {
             const card = h('section', 'dwm-lazy-card'); card.setAttribute('aria-label', '需要处理');
             for (const text of attention.body.filter(Boolean)) card.append(h('p', '', text));
-            const actions = { retry: () => button(attention.retryLabel, () => { pendingFocusKey = 'lazy-hero'; background(() => controller.lazyRetry()); }, { primary: true, key: 'lazy-retry', disabled: Boolean(view.activity) }),
+            const actions = { retry: () => button(attention.retryLabel, retryLazy, { primary: true, key: 'lazy-retry', disabled: Boolean(view.activity) || view.lazy.retry?.state === 'checking' }),
                 export: () => typeof exportProblem === 'function' && button('导出本次问题', () => call(async () => {
                     const data = await exportProblem(); clearLazyDownload();
                     const api = doc.defaultView?.URL ?? globalThis.URL, BlobType = doc.defaultView?.Blob ?? globalThis.Blob;
@@ -501,6 +631,10 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             if (attention.fine) card.append(h('p', 'dwm-lazy-fine', attention.fine));
             page.append(card);
         }
+        const refusedCard = renderRefusedNotice(view, true);
+        if (refusedCard) page.append(refusedCard);
+        const databaseCard = renderDatabaseNotice(view, true);
+        if (databaseCard) page.append(databaseCard);
         const recent = view.lazy.recent ?? [], section = h('section', 'dwm-lazy-section');
         section.append(h('h4', '', '最近自动处理'));
         if (recent.length) {
@@ -546,11 +680,22 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             }), h('p', 'dwm-muted dwm-hint', '检查角色主绑定和文件读取，不调用辅助模型。'));
         }
     }
+    function loadReuseBooks() {
+        call(async () => {
+            const result = await controller.reuseWorldbookPreview().catch(error => { throw reuseFailure(error); });
+            if (reuseDraft) reuseDraft.books = result.books ?? [];
+            return { executed: false };
+        }).catch(() => {});
+        render();
+    }
     function renderFirstRun(parent, view) {
         const panel = h('section', 'dwm-welcome');
         const scanning = Boolean(view.progress) || view.activity?.kind === 'initialize';
-        panel.append(h('h3', '', scanning ? '正在建立记忆' : '初始化本存档的记忆'));
-        panel.append(h('p', '', scanning
+        const reusing = view.progress?.stage === 'export-reuse';
+        panel.append(h('h3', '', reusing ? '正在沿用旧聊天的记忆' : scanning ? '正在建立记忆' : '初始化本存档的记忆'));
+        panel.append(h('p', '', reusing
+            ? `正在读取并核对导出的世界书${view.progress.total ? `（${view.progress.done} / ${view.progress.total}）` : ''}，不调用模型。完成前正文暂按原世界书发送。`
+            : scanning
             ? '先分类世界书，再补记已有剧情。扫描期间可继续聊天，正文暂按原世界书发送。'
             : '扫描当前世界书与历史剧情，建立随存档更新的动态副本，原世界书保持不变。新开场档自动初始化，已有剧情的存档需手动开始。'));
         const readiness = view.readiness ?? {};
@@ -573,6 +718,14 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         panel.append(row(button(view.initialization?.retry ? '手动扫描 / 重试初始化' : '开始初始化', () => initialize(view), { primary: true, disabled: !view.save || Boolean(view.progress) || Boolean(view.activity) || Object.values(readiness).some(value => value === false) }),
             button('设置辅助模型', () => { settingsNav = 'model'; navigate('settings'); }, { navigation: true, ghost: true })));
         panel.append(h('p', 'dwm-muted dwm-hint', '聊天越长，扫描越久、调用次数越多，建议先导出一份聊天备份。预设可在“设置 → 预设应用”中选择或扫描推荐，不影响建立记忆。'));
+        if (typeof controller.reuseExportedWorldbook === 'function' && !scanning) {
+            const reuse = h('div', 'dwm-group dwm-reuse');
+            reuse.append(h('h4', '', '沿用旧聊天的记忆'),
+                h('p', 'dwm-muted', '已用鱼忆“导出世界书”保存过旧聊天的记忆时，可直接沿用，无需重新扫描，也不调用模型。'),
+                row(button('选择导出的世界书', () => { reuseDraft = { source: 'book' }; dialog = 'reuse-export'; loadReuseBooks(); }, {
+                    key: 'reuse-open', disabled: !view.save || Boolean(view.activity) || readiness.chat === false || readiness.single === false })));
+            panel.append(reuse);
+        }
         if (view.connectionMode === 'test') panel.append(h('p', 'dwm-muted', '本页使用模拟模型，不会调用真实 API。'));
         parent.append(panel);
     }
@@ -616,7 +769,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (entry.needsReview) out.push(Object.assign(h('span', 'dwm-mark dwm-mark-review', '待核对'), { title: '后台改动需要核对' }));
         if (heldSources.has(entry.id)) out.push(Object.assign(h('span', 'dwm-mark dwm-mark-review', '待决定'), { title: '原书有新版本，需选择处理方式' }));
         else if (heldIds.has(entry.id)) out.push(badge('未同步'));
-        if (entry.scanBlocked) out.push(Object.assign(h('span', 'dwm-mark dwm-mark-review', '未扫描'), { title: '辅助接口的内容审核拒收了该条目，暂按原世界书发送' }));
+        if (entry.scanBlocked) out.push(Object.assign(h('span', 'dwm-mark dwm-mark-review', '未扫描'), { title: '辅助模型拒绝扫描该条目，暂按原世界书发送' }));
         const from = origin(entry);
         if (entry.source && entry.source.book !== currentBook) out.push(badge('外'));
         if (from === 'new') out.push(Object.assign(h('span', 'dwm-mark dwm-mark-new', '新'), { title: entry.origin === 'import' ? '导入的旧总结' : '鱼忆根据剧情新增' }));
@@ -1019,7 +1172,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         head.append(titleRow, h('p', 'dwm-muted', `来源：${sourceNames[sourceOf(entry)]}`));
         if (entry.source?.book && entry.source.book !== view.sourceBook) head.append(h('p', 'dwm-muted', `来自「${entry.source.book}」· UID ${entry.source.uid}`));
         const meta = [KIND_NAMES[entry.kind] ?? entry.kind, from === 'new' ? (entry.origin === 'import' ? '导入的旧总结' : '鱼忆新增') : from === 'changed' ? '存在改动' : '无改动',
-            entry.scanBlocked ? '辅助接口拒收，未扫描' : entry.status === 'deferred' ? '还没扫描过' : '', entry.needsReview ? '待核对' : '', `${textOf(entry).length.toLocaleString('zh-CN')} 字`,
+            entry.scanBlocked ? '辅助模型拒绝扫描' : entry.status === 'deferred' ? '还没扫描过' : '', entry.needsReview ? '待核对' : '', `${textOf(entry).length.toLocaleString('zh-CN')} 字`,
             entry.scopeId && entry.scopeId !== 'global' ? `范围 ${entry.scopeId}` : ''].filter(Boolean);
         head.append(h('p', 'dwm-detail-meta', meta.join(' · ')));
         let scanned = view.save?.scannedTiers?.[entry.id];
@@ -1055,7 +1208,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
                     detailView === 'held' ? null : button('对比新原文', () => { detailView = 'held'; editing = false; render(); }, { navigation: true, ghost: true, key: `held-diff-${entry.id}` })));
             head.append(box);
         }
-        if (entry.scanBlocked) head.append(h('p', 'dwm-hint dwm-muted', '扫描时，辅助接口的内容审核拒收了该条目。鱼忆未接管该条目，酒馆仍按原世界书的设置发送。更换审核较宽松的辅助接口后，将其设为常驻或按需，即可重新扫描。'));
+        if (entry.scanBlocked) head.append(h('p', 'dwm-hint dwm-muted', '扫描时，辅助模型拒绝处理该条目。鱼忆未接管该条目，酒馆仍按原世界书的设置发送。可更换辅助模型或预设后，在面板顶部的提示中重新扫描。'));
         else if (gatedImportant) head.append(h('p', 'dwm-hint dwm-muted', '扫描时鱼忆把该条目判为重要，但作者规则要求它的关键词出现后才可选，因此按按需处理。如需每轮发送，请手动设为常驻。'));
         else if (tier !== 'off' && entry.status === 'deferred') head.append(h('p', 'dwm-hint dwm-muted', '该条目在扫描时处于关闭状态，尚未扫描。'));
         parent.append(head);
@@ -1171,9 +1324,55 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     function renderDialog(view) {
         const back = h('div', 'dwm-modal-back');
         const box = h('div', 'dwm-modal'); box.setAttribute('role', 'dialog'); box.setAttribute('aria-modal', 'true');
-        const close = () => { dialog = null; transferDraft = null; render(); };
+        const close = () => { dialog = null; transferDraft = null; reuseDraft = null; render(); };
         const unavailable = !view.save?.initialized || Boolean(view.activity);
-        if (dialog === 'extra-book') {
+        if (dialog === 'reuse-export') {
+            const draft = reuseDraft ?? (reuseDraft = { source: 'book' }), working = view.activity?.kind === 'initialize';
+            box.setAttribute('aria-label', '沿用旧聊天的记忆');
+            box.append(h('h3', '', '沿用旧聊天的记忆'), h('p', 'dwm-muted', '选择用鱼忆“导出世界书”保存的世界书，直接作为本聊天的记忆，旧聊天的故事脉络与物品一并沿用。不调用模型，原世界书和旧聊天均保持不变。'));
+            box.append(segments([['book', '酒馆世界书'], ['file', '本地文件']], draft.source, id => { reuseDraft = { source: id, books: draft.books }; render(); }, { key: 'reuse-source', small: true, disabled: working }));
+            if (draft.source === 'book') {
+                if (!draft.books) box.append(h('p', 'dwm-muted', '正在读取世界书列表…'));
+                else if (!draft.books.length) box.append(h('p', 'dwm-empty', '暂无可读取的世界书。'));
+                else {
+                    box.append(field('搜索', draft.search ?? '', value => { draft.search = value; render(); }, { key: 'reuse-search' }).wrap);
+                    const list = h('div', 'dwm-import-list dwm-book-list');
+                    for (const book of draft.books) {
+                        if (draft.search && !book.name.includes(draft.search)) continue;
+                        const item = button(book.name, () => call(async () => {
+                            const result = await controller.reuseWorldbookPreview(book.name).catch(error => { throw reuseFailure(error); });
+                            if (reuseDraft === draft) draft.preview = result;
+                            return { executed: false };
+                        }), { ghost: true, className: 'dwm-book-item', key: `reuse-book-${book.name}`, disabled: working });
+                        item.setAttribute('aria-pressed', String(draft.preview?.bookName === book.name));
+                        list.append(item);
+                    }
+                    box.append(list.childElementCount ? list : h('p', 'dwm-empty', '没有匹配的世界书。'));
+                }
+                if (draft.preview) box.append(h('p', draft.preview.reusable ? 'dwm-notice' : 'dwm-warning', draft.preview.reusable
+                    ? `《${draft.preview.bookName}》共 ${draft.preview.count} 条，可以直接沿用。`
+                    : `《${draft.preview.bookName}》不是鱼忆导出的世界书，无法直接沿用。可点击“开始初始化”扫描建立记忆。`));
+            } else {
+                const input = field('选择鱼忆导出的世界书 JSON 文件', '', () => {}, { type: 'file', key: 'reuse-file' });
+                input.input.accept = '.json'; input.input.disabled = working;
+                input.input.addEventListener('change', () => {
+                    const file = input.input.files?.[0]; if (!file) return;
+                    call(async () => { const text = await file.text(); if (reuseDraft === draft) Object.assign(draft, { text, fileName: file.name }); return { executed: false }; });
+                });
+                box.append(input.wrap);
+                if (draft.fileName) box.append(h('p', 'dwm-muted', `已选择：${draft.fileName}。确认后读取并核对文件内容。`));
+            }
+            if (working && view.progress?.stage === 'export-reuse') box.append(h('p', 'dwm-muted', `正在读取并核对（${view.progress.done} / ${view.progress.total}）`));
+            const ready = draft.source === 'book' ? Boolean(draft.preview?.reusable) : Boolean(draft.text);
+            const foot = h('div', 'dwm-modal-foot');
+            foot.append(button('取消', close, { navigation: true, ghost: true, disabled: working }), button(draft.source === 'book' && draft.preview?.reusable ? `沿用 ${draft.preview.count} 条` : '沿用', () => call(async () => {
+                const source = draft.source === 'book' ? { bookName: draft.preview.bookName } : { text: draft.text };
+                const result = await controller.reuseExportedWorldbook(source).catch(error => { throw reuseFailure(error); });
+                reuseDraft = null; dialog = null; tab = 'library';
+                return { message: `已沿用 ${result.count} 条资料。${result.preservedNative ? `主世界书另有 ${result.preservedNative} 条未包含在导出文件中，继续按原世界书使用。` : ''}` };
+            }), { primary: true, key: 'reuse-confirm', disabled: !ready || working || Boolean(view.activity) }));
+            box.append(foot);
+        } else if (dialog === 'extra-book') {
             box.setAttribute('aria-label', '从其他世界书加入条目');
             box.append(h('h3', '', '从其他世界书加入条目'));
             const scanning = view.activity?.kind === 'extra-book';
@@ -1199,7 +1398,9 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
                 if(extraDraft.added?.length) box.append(button(`查看已加入的 ${extraDraft.added.length} 条`,()=>{recentlyAdded=new Set(extraDraft.added);overviewFilter='recent-additions';section='entries';tab='library';expanded.add('classification-overview');close();},{navigation:true,ghost:true}));
                 const rows=extraDraft.entries.filter(e=>!extraSearch || e.title.includes(extraSearch));
                 const selectable=rows.filter(e=>!['script','toolong','added'].includes(e.flag));
-                if(selectable.length) box.append(button(`全选可加入的 ${selectable.length} 条`,()=>{selectable.forEach(e=>extraDraft.chosen.add(String(e.uid)));render();},{disabled:scanning||selectable.every(e=>extraDraft.chosen.has(String(e.uid))),ghost:true}));
+                if(selectable.length) box.append(row(
+                    button(`全选可加入的 ${selectable.length} 条`,()=>{selectable.forEach(e=>extraDraft.chosen.add(String(e.uid)));render();},{disabled:scanning||selectable.every(e=>extraDraft.chosen.has(String(e.uid))),ghost:true}),
+                    button('全不选',()=>{selectable.forEach(e=>extraDraft.chosen.delete(String(e.uid)));render();},{disabled:scanning||!selectable.some(e=>extraDraft.chosen.has(String(e.uid))),ghost:true})));
                 const list=h('div','dwm-import-list');
                 for(const entry of rows) {
                     const row=h('label','dwm-import-item'), check=focusKey(h('input'),`extra-${entry.uid}`);check.type='checkbox';
@@ -1353,7 +1554,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             }, clearing ? '记录已清除' : '条目已复原'), { danger: true, disabled: unavailable || !entry })));
         } else if (dialog === 'export') {
             box.setAttribute('aria-label', '导出世界书');
-            box.append(h('h3', '', '导出世界书'), h('p', 'dwm-muted', '将鱼忆维护后的世界书另存为一本酒馆世界书，其中包含故事脉络与物品。导入酒馆并绑定到新聊天后，即可继续使用。'));
+            box.append(h('h3', '', '导出世界书'), h('p', 'dwm-muted', '将鱼忆维护后的世界书另存为一本酒馆世界书，其中包含故事脉络与物品。在新聊天的初始化页点击“选择导出的世界书”，即可直接沿用，无需重新扫描。'));
             const foot = h('div', 'dwm-modal-foot');
             if (transferDownload) {
                 const link = h('a', 'dwm-button dwm-primary', '下载世界书文件'); link.href = transferDownload.url; link.download = `${view.sourceBook || '鱼忆'} · 鱼忆.json`;
@@ -1654,10 +1855,15 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             setting('省略已记忆的原文', [keep, h('span', 'dwm-muted dwm-hint', '轮'), windowSwitch],
                 { description: `保留最近 ${current.recentTurns ?? 12} 轮完整对话${Number.isInteger(view.window?.omittedCount) ? ` · 上一轮省略了 ${view.window.omittedCount} 条` : ''}`, helpKey: 'window',
                     helpText: '只在发送时省掉已经整理进记忆的旧原文，聊天记录不删。和其他自动隐藏楼层的工具只开一个。' }),
-            view.save?.initialized ? toggle('记录我的物品', view.save.data.inventoryEnabled, '角色卡已有背包系统时可关闭', value => call(() => controller.manual({ type: 'inventory-toggle', enabled: value }))) : null));
+            view.save?.initialized ? toggle('记录我的物品', view.save.data.inventoryEnabled, '角色卡已有背包系统时可关闭', value => call(() => controller.manual({ type: 'inventory-toggle', enabled: value }))) : null,
+            typeof controller.setDatabaseExportExclusion === 'function' && (view.databaseExports?.candidates?.length || view.databaseExports?.excluded)
+                ? toggle('排除数据库插件导出的条目', Boolean(view.databaseExports.excluded), `主世界书中识别到 ${view.databaseExports.candidates?.length ?? 0} 条（条目名以 TavernDB-ACU- 开头）。排除后不再扫描和发送，原世界书不变，可随时撤回。`,
+                    value => call(() => controller.setDatabaseExportExclusion(value), value ? '已排除数据库插件导出的条目' : '已恢复数据库插件导出的条目')) : null));
         if (appearance) {
             const dock = appearance.dock();
             page.append(group(
+                appearance.setToolbarIcon ? toggle('在顶栏显示鱼忆图标', appearance.toolbarIcon(), '关闭后，可从输入框旁的魔法棒菜单打开鱼忆',
+                    value => { appearance.setToolbarIcon(value); render(); }) : null,
                 setting('悬浮气泡', bubbleSegments()),
                 // A dragged bubble sits between presets; light the nearest one.
                 setting('气泡位置', [segments([['left', '靠左'], ['right', '靠右']], dock.edge, value => { appearance.setDock({ edge: value }); render(); }, { key: 'bubble-edge', small: true, disabled: dock.visible === false }),
@@ -1783,6 +1989,19 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (!preset.saved && view.preset?.saved?.selected?.length) page.append(h('p', 'dwm-muted', '旧版已确认的语言偏好仍生效；应用这里的选择后会替换旧偏好。'));
         if (!preset.entries.length) { page.append(h('p', 'dwm-empty', '当前没有可读取的聊天补全预设文本条目。不影响使用鱼忆。')); return; }
         if (draft) page.append(h('p', 'dwm-notice', '已生成推荐，可以继续调整，点“应用”后生效。'));
+        const pickedChars = preset.entries.filter(e => applicationSelection.has(e.id)).reduce((n, e) => n + (e.content?.length ?? 0), 0);
+        page.append(h('p', pickedChars > 5000 ? 'dwm-warning' : 'dwm-muted', applicationSelection.size
+            ? `已选 ${applicationSelection.size} 条，约 ${countOf(pickedChars)} 字，每次辅助请求都会附带。${pickedChars > 5000 ? '内容较多，会延长辅助请求的耗时并增加花费；文风、词库、写作范例等正文写作条目通常无需交给鱼忆。' : ''}`
+            : '未选择条目，鱼忆的辅助请求不附带预设内容。'));
+        const actions = row(button('沿用原预设开关', () => { applicationSelection = new Set(preset.entries.filter(e => e.enabled).map(e => e.id)); render(); }, { disabled, ghost: true }),
+            button('全部关闭', () => { applicationSelection = new Set(); render(); }, { disabled, ghost: true }),
+            button('让模型推荐', () => call(() => controller.scanPresetApplication()), { disabled, title: '会调用一次模型' }),
+            button('应用', () => call(async () => {
+                await controller.savePresetApplication([...applicationSelection], preset.fingerprint,
+                    Object.fromEntries(Object.entries(applicationPositions).filter(([id]) => applicationSelection.has(id))));
+                applicationKey = null;
+            }, '已应用，可在“记录 → 收发”核对实际请求'), { primary: true, disabled }));
+        actions.classList.add('dwm-preset-actions'); page.append(actions);
         const list = h('div', 'dwm-group');
         for (const entry of preset.entries) {
             const on = applicationSelection.has(entry.id);
@@ -1798,14 +2017,6 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             sw.labelBox.append(source); list.append(sw);
         }
         page.append(list);
-        page.append(row(button('沿用原预设开关', () => { applicationSelection = new Set(preset.entries.filter(e => e.enabled).map(e => e.id)); render(); }, { disabled, ghost: true }),
-            button('全部关闭', () => { applicationSelection = new Set(); render(); }, { disabled, ghost: true }),
-            button('让模型推荐', () => call(() => controller.scanPresetApplication()), { disabled, title: '会调用一次模型' }),
-            button('应用', () => call(async () => {
-                await controller.savePresetApplication([...applicationSelection], preset.fingerprint,
-                    Object.fromEntries(Object.entries(applicationPositions).filter(([id]) => applicationSelection.has(id))));
-                applicationKey = null;
-            }, '已应用，可在“记录 → 收发”核对实际请求'), { primary: true, disabled })));
     }
     function renderConnection(page, view) {
         if (view.connectionMode === 'test') { page.append(h('p', 'dwm-notice', '演示模式：当前使用模拟模型，没有真实 API 请求。')); return; }
@@ -1995,7 +2206,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     container.addEventListener('compositionstart', onCompositionStart);
     container.addEventListener('compositionend', onCompositionEnd);
     container.addEventListener('keydown', onKeydown);
-    const unsubscribe = controller.subscribe?.(() => render()) ?? (() => {});
+    const unsubscribe = controller.subscribe?.(() => render(), {signalOnly:true}) ?? (() => {});
     render();
     return { render, destroy() {
         if (destroyed) return;

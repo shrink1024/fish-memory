@@ -1,3 +1,4 @@
+import { isDatabaseExport, passesSourceSwitch } from '../core/source-book.js';
 import { trackRerollIntent } from './reroll-intent.js';
 import { createPromptRegex } from './prompt-regex.js';
 /** SillyTavern boundary. All persistent state belongs to the current chat. */
@@ -191,8 +192,13 @@ export async function createSillyTavernHost(deps = {}) {
                 const error = await response?.json?.().catch(() => null);
                 throw new Error(error?.error === 'integrity' ? 'Chat integrity check rejected save' : `Chat save failed (${response?.status ?? 'unknown'})`);
             }
-            const result = await response.json();
-            if (result?.ok !== true) throw new Error('Chat save was not acknowledged');
+            const result = await response.json().catch(() => null);
+            const acknowledged = result?.ok === true;
+            if (!acknowledged && (result?.error || result?.ok === false || persistence?.acknowledge)) {
+                throw Object.assign(new Error('Chat save was not acknowledged'), {dwmStorageReason:'unconfirmed-write'});
+            }
+            // Some hosts omit ok on HTTP success. Only the verified full disk
+            // readback below can certify a missing acknowledgement.
             if (persistence?.acknowledge) {
                 persistence.acknowledge(result, chat, target);
                 serialized = JSON.stringify(chat);
@@ -200,26 +206,29 @@ export async function createSillyTavernHost(deps = {}) {
             if (readLive() !== serialized) continue;
             const verify = await request('/api/chats/get', { method: 'POST', headers, cache: 'no-cache',
                 body: JSON.stringify({ ch_name: character.name, file_name: fileName, avatar_url: character.avatar }) });
-            if (!verify?.ok) throw new Error('保存后的聊天核验失败，记忆进度未确认');
+            if (!verify?.ok) throw Object.assign(new Error('保存后的聊天核验失败，记忆进度未确认'),{dwmStorageReason:'readback-unavailable'});
             const saved = await verify.json();
             if (readLive() !== serialized) continue;
             const equal = persistence?.equal ?? ((left, right) => JSON.stringify(left) === JSON.stringify(right));
             if (!Array.isArray(saved) || !equal(saved[0]?.chat_metadata, chat[0].chat_metadata)
-                || !equal(saved.slice(1), expectedMessages)) throw new Error('聊天保存结果与提交不符，请重新载入后核对');
+                || !equal(saved.slice(1), expectedMessages)) throw Object.assign(new Error('聊天保存结果与提交不符，请重新载入后核对'),{dwmStorageReason:acknowledged?'readback-mismatch':'unconfirmed-write'});
             persistence?.verified?.(saved, target);
             return;
         }
-        throw new Error('其他工具仍在更新聊天，本次保存未能确认，请稍后重新载入核对');
+        throw Object.assign(new Error('其他工具仍在更新聊天，本次保存未能确认，请稍后重新载入核对'),{dwmStorageReason:'live-chat-changing'});
     });
     const setPrompt = deps.setExtensionPrompt ?? script.setExtensionPrompt ?? ((...args) => ctx().setExtensionPrompt(...args));
     const promptTypes = script.extension_prompt_types ?? { IN_CHAT: 1 };
     const promptRoles = script.extension_prompt_roles ?? { SYSTEM: 0 };
     let plan = null;
+    let excludedByPlayer = () => false;
     // Desired omissions are page-local. Native chat objects remain sendable when
     // this extension is disabled, uninstalled, or absent on another client.
     let windowChatId = null;
     const windowKeys = new Set();
-    let outgoingWindow = { omittedCount: 0, reason: '本轮尚未裁剪历史' };
+    const unmeasuredWindow = () => ({ omittedCount: 0, reason: '本轮尚未裁剪历史' });
+    let outgoingWindow = unmeasuredWindow(), outgoingChatId = null;
+    const windowMeasurements = new WeakMap();
     let nativeAudit = null;
     let generationType = null;
     let replacement = null;
@@ -397,11 +406,14 @@ export async function createSillyTavernHost(deps = {}) {
         return settings.world_names.includes(target.primaryName);
     }
 
+    const exportMarkers = new WeakMap();
     async function readBookEntries(bookName, target, serial) {
         const loaded = await worldInfo.loadWorldInfo(bookName);
         assertWorldbookCurrent(target, serial);
         if (!loaded || typeof loaded.entries !== 'object' || loaded.entries === null) throw new Error(worldbookMessages['read-failed']);
-        return Object.values(copy(loaded.entries));
+        const entries = Object.values(copy(loaded.entries));
+        if (loaded.fishMemoryExport) exportMarkers.set(entries, loaded.fishMemoryExport);
+        return entries;
     }
 
     async function withinWorldbookDeadline(promise, deadline) {
@@ -515,7 +527,7 @@ export async function createSillyTavernHost(deps = {}) {
     function eligible(entry, { silent = false, type = generationType } = {}) {
         const uncertain = reason => silent ? false : uncertainEligibility(entry, reason);
         const native = entry?.source?.metadata ?? entry;
-        if (!native || native.disable === true) return false;
+        if (!native || !passesSourceSwitch(entry)) return false;
         if (Array.isArray(native.triggers) && native.triggers.length && (!type || !native.triggers.includes(type))) return false;
         const live = ctx();
         const character = live.characters?.[live.characterId ?? live.this_chid];
@@ -566,6 +578,7 @@ export async function createSillyTavernHost(deps = {}) {
     }
 
     const storage = {
+        acceptsEncodedSave: true,
         async read(chatId) {
             if (currentIdentity(ctx()) !== chatId) throw new Error('存档已经切换');
             const stored = ctx().chatMetadata?.[META_KEY] ?? null;
@@ -612,7 +625,6 @@ export async function createSillyTavernHost(deps = {}) {
     function clearPlan() {
         plan = null;
         nativeAudit = null;
-        outgoingWindow = { omittedCount: 0, reason: '本轮尚未裁剪历史' };
         for (const key of Object.values(SLOT_KEYS)) putSlot(key, '', 0);
     }
 
@@ -652,10 +664,19 @@ export async function createSillyTavernHost(deps = {}) {
         if (!dynamic) return true;
         if (TEMPLATE_ACTIVATION.test(String(original?.content ?? ''))) return true;
         const tiered = ['constant', 'onDemand', 'off'].includes(dynamic.tier);
-        return !tiered && dynamic.status === 'deferred' && !original?.disable;
+        return !tiered && dynamic.status === 'deferred' && (dynamic.scanBlocked === true || !original?.disable);
     }
     /** Mutates only arrays assembled for this World Info scan. Never writes a book. */
     function applyWorldInfoEntries(data) {
+        if (excludedByPlayer(currentIdentity(ctx()))) {
+            for (const bucket of LORE_BUCKETS) {
+                const rows = data?.[bucket];
+                if (!Array.isArray(rows)) continue;
+                for (let index = rows.length - 1; index >= 0; index--) {
+                    if (isDatabaseExport(rows[index])) rows.splice(index, 1);
+                }
+            }
+        }
         const active = plan;
         if (!active || currentIdentity(ctx()) !== active.chatId) return;
         const live = ctx();
@@ -772,14 +793,7 @@ export async function createSillyTavernHost(deps = {}) {
         return count;
     }
 
-    // ST calls this on its assembled coreChat copies, before worldbook scanning.
-    // Never mutate messages/extra: ST shallow-copies those objects.
-    async function filterOutgoingHistory(chat, _contextSize, _abort, type) {
-        if (!['quiet', 'impersonate'].includes(type)) outgoingWindow = { omittedCount: 0, reason: '本轮保留完整历史' };
-        if (!Array.isArray(chat) || !plan || !windowKeys.size || ['quiet', 'impersonate'].includes(type)
-            || plan.chatId !== currentIdentity(ctx()) || windowChatId !== plan.chatId
-            || plan.bookName !== snapshot(true).bookName) return;
-        const expected = plan;
+    async function requiresFullHistory(main, expected) {
         // Native timed effects use this exact chat length. Read raw books only:
         // getSortedEntries would execute template hooks twice in the same turn.
         const live = ctx(), character = live.characters?.[live.characterId ?? live.this_chid];
@@ -787,18 +801,40 @@ export async function createSillyTavernHost(deps = {}) {
         const extra = worldInfo.world_info?.charLore?.find(item => item.name === file)?.extraBooks ?? [];
         // Fish clears the timers of main-book entries it takes over; native
         // pass-through entries and every other book still count the chat length.
-        const main = snapshot(true).bookName;
         const books = new Set([main, ...extra, ...(worldInfo.selected_world_info ?? []),
             live.chatMetadata?.[worldInfo.METADATA_KEY ?? 'world_info'],
             (live.powerUserSettings ?? powerUser?.power_user)?.persona_description_lorebook].filter(Boolean));
         const timed = (name, entry) => !entry.disable && (entry.sticky || entry.cooldown || entry.delay)
             && (name !== main || (!expected.configuration.has(entry.uid) && !expected.configuration.has(sourceId(main, entry.uid))
                 && nativePassThrough(entry, expected.entries.get(`${main}\0${entry.uid}`))));
+        const names = [...books];
+        const loaded = await Promise.all(names.map(name => worldInfo.loadWorldInfo(name)));
+        return loaded.some((book, index) => !book?.entries || Object.values(book.entries).some(entry => timed(names[index], entry)));
+    }
+
+    async function previewWindowPreserved(save, configUids) {
+        const entries = new Map(Object.values(save.data.entries).filter(entry => entry.source)
+            .map(entry => [`${entry.source.book}\0${entry.source.uid}`, entry]));
         try {
-            const names = [...books];
-            const loaded = await Promise.all(names.map(name => worldInfo.loadWorldInfo(name)));
+            return await requiresFullHistory(save.bookName, { configuration: new Set(configUids), entries });
+        } catch { return true; }
+    }
+
+    // ST calls this on its assembled coreChat copies, before worldbook scanning.
+    // Never mutate messages/extra: ST shallow-copies those objects.
+    async function filterOutgoingHistory(chat, _contextSize, _abort, type) {
+        if (!Array.isArray(chat) || ['quiet', 'impersonate'].includes(type)) return;
+        outgoingChatId = currentIdentity(ctx());
+        const previous = windowMeasurements.get(chat);
+        const earlierCount = plan && previous?.plan === plan ? previous.omittedCount : 0;
+        outgoingWindow = { omittedCount: earlierCount, reason: '本轮保留完整历史' };
+        if (!plan || !windowKeys.size || plan.chatId !== outgoingChatId || windowChatId !== plan.chatId
+            || plan.bookName !== snapshot(true).bookName) return;
+        const expected = plan;
+        try {
+            const preserve = await requiresFullHistory(expected.bookName, expected);
             if (plan !== expected || plan.chatId !== currentIdentity(ctx())) return;
-            if (loaded.some((book, index) => !book?.entries || Object.values(book.entries).some(entry => timed(names[index], entry)))) {
+            if (preserve) {
                 outgoingWindow = { omittedCount: 0, reason: '原生世界书含时间条件或未完整加载，保留完整历史' };
                 warn('native-timed-window-preserved', '本轮世界书包含粘性、冷却或延迟条件（或尚未完整加载），鱼忆保留完整原文，以维持原生世界书计时。');
                 return;
@@ -813,6 +849,8 @@ export async function createSillyTavernHost(deps = {}) {
         for (let index = chat.length - 1; index >= 0; index--) {
             if (windowKeys.has(messageKey(chat[index], index, true))) { chat.splice(index, 1); outgoingWindow.omittedCount++; }
         }
+        // ST may invoke one global interceptor for several installed manifests on the same array.
+        windowMeasurements.set(chat, { plan: expected, omittedCount: outgoingWindow.omittedCount });
         outgoingWindow.reason = outgoingWindow.omittedCount ? '本轮已省略有记忆覆盖的旧原文' : '本轮无需省略原文';
     }
 
@@ -824,6 +862,8 @@ export async function createSillyTavernHost(deps = {}) {
         const types = deps.eventTypes ?? ctx().eventTypes ?? script.event_types;
         let active = true, currentRun = null, pendingStart = null;
         let lockedRun = null;
+        excludedByPlayer = id => controller.databaseExportsExcluded?.(id) === true;
+        disposers.push(()=>{excludedByPlayer=()=>false;});
         const preflights = new WeakMap();
         const rerollIntent = trackRerollIntent(globalThis.document, () => ctx().chat, () => currentIdentity(ctx()), () => script.isGenerating?.());
         disposers.push(() => rerollIntent.dispose());
@@ -1193,7 +1233,7 @@ export async function createSillyTavernHost(deps = {}) {
         return result;
     }
 
-    return { selectionContextSignature, initializationSnapshot: () => snapshot(false,{history:true}), statusSnapshot: () => snapshot(true,{project:false}), listWorldbooks, promptRegexSignature: promptRegex.signature, supplementaryBooks, readSupplementaryBook, snapshot, generationSnapshot, pendingReplacement, previewSnapshot: () => snapshot(true), previewEligible: entry => eligible(entry, { silent: true, type: 'normal' }), loadWorldbook, worldbookStatus, checkWorldbook, eligible, storage, setPlan, clearPlan, applyWorldInfoEntries, applyWindow, restoreLegacyWindow, filterOutgoingHistory, bindController, rawGenerate, stopGeneration, auxiliaryReadiness,
+    return { worldbookExportMarker: rows => exportMarkers.get(rows), selectionContextSignature, previewWindowPreserved, initializationSnapshot: () => snapshot(false,{history:true}), statusSnapshot: () => snapshot(true,{project:false}), listWorldbooks, promptRegexSignature: promptRegex.signature, supplementaryBooks, readSupplementaryBook, snapshot, generationSnapshot, pendingReplacement, previewSnapshot: () => snapshot(true), previewEligible: entry => eligible(entry, { silent: true, type: 'normal' }), loadWorldbook, worldbookStatus, checkWorldbook, eligible, storage, setPlan, clearPlan, applyWorldInfoEntries, applyWindow, restoreLegacyWindow, filterOutgoingHistory, bindController, rawGenerate, stopGeneration, auxiliaryReadiness,
         readMvu: settings => readMvuProjection({ context: ctx, settings, globals: deps.globals ?? globalThis }),
-        getWarnings: () => copy(warnings), windowStatus: () => copy(outgoingWindow) };
+        getWarnings: () => copy(warnings), windowStatus: () => outgoingChatId === currentIdentity(ctx()) ? copy(outgoingWindow) : unmeasuredWindow() };
 }

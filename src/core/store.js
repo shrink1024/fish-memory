@@ -206,7 +206,7 @@ function replayOnPath(state, sourceKeys) {
     next.storyKeys = sourceKeys.slice(0, retainedLength);
     next.inventoryDisabledAt = inventoryDisabledAt;
     const manualReasons = new Set(['edit', 'reset', 'classify', 'promote', 'promote-from-pool', 'import-memory', 'extra-book', 'source-held-resolve']);
-    next.audit = state.audit.filter(item => survivingSummaryEdits.has(item.id) || item.reason === 'rollback-remove'
+    next.audit = state.audit.filter(item => ['database-exports-excluded','database-exports-restored'].includes(item.reason) || survivingSummaryEdits.has(item.id) || item.reason === 'rollback-remove'
         || (manualReasons.has(item.reason) && data.entries[item.entryId]));
     return enforceRemovals(next);
 }
@@ -308,12 +308,24 @@ export class MemoryStore {
             const saved=await this.#persist(next);this.lastRollback=null;return saved;
         });
     }
+    async adoptExport({ next, encoded }, previous, assertCurrent) {
+        return this.#queue.run(async () => {
+            assertCurrent();
+            invariant(this.state === previous && !previous.initialized && next.id === previous.id
+                && next.chatId === previous.chatId && next.bookName === previous.bookName && next.revision === previous.revision + 1,
+                'export-reuse:save-changed');
+            await this.#write(next.chatId, this.storage.acceptsEncodedSave ? encoded : next, previous.revision);
+            this.state = next;
+            this.lastRollback = null;
+        });
+    }
     async replaceFromDraft(draft, expectedRevision) {
         return this.#queue.run(async () => {
             invariant(this.state.revision === expectedRevision && this.state.chatId === draft.chatId, '初始化期间存档已经变化');
             const next = clone(validateSave(draft));
             next.id = this.state.id; next.parentId = this.state.parentId;
             next.preferences = clone(this.state.preferences ?? {});
+            next.audit = [...this.state.audit.filter(row=>['database-exports-excluded','database-exports-restored'].includes(row.reason)),...next.audit].slice(-this.auditLimit);
             // The same atomic write confirms completion and clears a persisted
             // automatic-attempt marker. Failed drafts leave that marker intact.
             delete next.preferences.autoInitialization;
@@ -674,6 +686,21 @@ export class MemoryStore {
             invariant(this.state.data.inventoryEnabled, '物品清单尚未开启');
             if (this.state.inventoryDisabledAt === null) return this.snapshot();
             return this.#commitData(clone(this.state.data), clone(this.state.processed), 'inventory-catchup');
+        });
+    }
+    async setDatabaseExportExclusion(enabled) {
+        return this.#queue.run(async () => {
+            invariant(this.state && typeof enabled === 'boolean', 'database-exclusion:invalid');
+            if (Boolean(this.state.preferences?.excludeDatabaseExports) === enabled) return this.snapshot();
+            const next = this.snapshot();
+            next.preferences = { ...next.preferences, excludeDatabaseExports: enabled };
+            next.audit.push({
+                id: uid('audit'), at: new Date().toISOString(),
+                reason: enabled ? 'database-exports-excluded' : 'database-exports-restored',
+                entryId: '$database-exports', scopeId: GLOBAL_SCOPE, before: '', after: '', evidence: [],
+            });
+            next.audit = next.audit.slice(-this.auditLimit);
+            return this.#persist(next);
         });
     }
     async updatePreferences(patch) {

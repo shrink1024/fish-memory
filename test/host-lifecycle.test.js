@@ -252,3 +252,32 @@ test('native regenerate reuses the selection made before the player input was co
         assert.equal(f.live.chat.at(-1).mes,'first candidate','selection does not write narration');
     }finally{globalThis.EjsTemplate=previousTemplate;}
 }));
+
+for (const lazyMode of [false,true]) test(`D41 explicit tiers pass host eligibility and the native worldbook hook (lazy=${lazyMode})`,async()=>withHost(async(f,host)=>{
+    const previous=globalThis.EjsTemplate;
+    globalThis.EjsTemplate={getFeatures:()=>({enabled:true})};
+    const names=['mandatory','picked','unpicked','untouched','off','wrong-char','wrong-type'];
+    const raw=names.map((comment,uid)=>({uid,comment,content:'source '+comment,disable:true,constant:false,
+        ...(uid===5?{characterFilter:{names:['other']}}:{}),...(uid===6?{triggers:['swipe']}: {})}));
+    f.deps.worldInfo.loadWorldInfo=async()=>({entries:Object.fromEntries(raw.map(e=>[e.uid,structuredClone(e)]))});
+    f.live.chat=[{is_user:true,mes:'old story',extra:{}}];let disk;const scans=[],catalogs=[];
+    host.storage.read=async()=>structuredClone(disk);host.storage.write=async(_,v)=>{disk=structuredClone(v)};
+    const c=new Controller(host,{settings:{lazyMode},lazyClock:{setTimer:()=>1,clearTimer(){}},model:{complete:async req=>{
+        if(req.purpose==='initialize'){scans.push(...req.input.entries.map(e=>e.title));return {strategy:'',entries:req.input.entries.map(e=>({id:e.id,kind:'fact',intro:e.title,segments:[{id:'body',writable:true}]}))};}
+        if(req.purpose==='select'){catalogs.push(req.input.catalog);return {ids:req.input.catalog.filter(e=>e.title==='picked').map(e=>e.id)};}
+        return {operations:[]};
+    }}});
+    try{
+        host.bindController(c);await c.start();if(lazyMode)await c.readinessChanged();else await c.initialize();
+        const id=i=>'source:main:'+i;
+        await c.setEntryTiers([id(0),id(5),id(6)],'constant');await c.setEntryTiers([id(1),id(2)],'onDemand');await c.setEntryTiers([id(4)],'off');
+        assert.deepEqual(scans.sort(),['mandatory','picked','unpicked','wrong-char','wrong-type']);
+        const preview=(await c.previewPrompts()).stages.find(s=>s.id==='narration').input;
+        await beforeNative(f);
+        assert.deepEqual(catalogs.at(-1).map(e=>e.title).sort(),['mandatory','picked','unpicked']);
+        const data={characterLore:raw.map(e=>({...e,world:'main'}))};host.applyWorldInfoEntries(data);
+        assert.deepEqual(data.characterLore.filter(e=>!e.disable).map(e=>e.comment),['mandatory','picked']);
+        assert.ok(raw.every(e=>e.disable));
+        assert.ok(!preview.disabledSourceEntries.some(e=>e.title==='mandatory'));
+    }finally{globalThis.EjsTemplate=previous;}
+}));

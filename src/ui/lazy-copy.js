@@ -107,7 +107,7 @@ export function lazyHeadline(view, now = Date.now()) {
     if (status.state === 'waiting-retry') {
         const next = at(status.nextRetryAt);
         return { tone: 'quiet', title: status.retryReason === 'connection' ? '连接暂时中断' : '等待自动重试',
-            sub: `${status.retryReason === 'connection' ? '' : '上次整理未完成，'}${next ? `将于 ${next} 自动重试` : '将在下次发送消息后重试'}，剧情不受影响。` };
+            sub: `${status.retryReason === 'connection' ? '' : '上次整理未完成，'}${next ? `将于 ${next} 自动重试` : '将在下次发送消息后重试'}，剧情不受影响。`, action: 'retry-now' };
     }
     // status.floor is the processing cursor: ignored floors are inside it but were never remembered.
     const ignored = Number(status.ignoredFloors) || 0;
@@ -154,4 +154,32 @@ export function lazyRecord(record) {
     if (r.type === 'ignored') return { text: `已忽略${floors(r.from, r.to)}，不再重试` };
     if (r.type === 'paused') return { text: PAUSED[r.reason] ?? '自动处理未完成，已暂停' };
     return { text: '自动处理' };
+}
+
+// D37: a manual retry either starts or says why it could not. Codes come from controller.lazyRetry().
+const RETRY_BLOCKED = {
+    'mode-off': '超级懒人模式已关闭，未执行重试。', disabled: '超级懒人模式已关闭，未执行重试。',
+    'memory-off': '鱼忆或本存档的记忆已关闭，未执行重试。请先在“设置 → 常用”中打开。',
+    'chat-unavailable': '当前没有可处理的单角色聊天或主世界书，未执行重试。',
+    'context-changed': '聊天已切换，本次重试已取消。',
+    'source-rebound': '角色绑定的主世界书已更换，请先处理此变化，再重试。',
+    busy: '其他任务正在进行，请待其完成后再重试。',
+    'scope-pending': '本轮剧情的资料范围尚待确认，请待本轮回复完成后再重试。',
+    'template-unavailable': '提示词模板未启用，未执行重试。请先在酒馆中启用。',
+    'connection-unavailable': '辅助连接尚未就绪，未执行重试。请检查“设置 → 辅助模型”或酒馆的连接。',
+    'empty-history': '当前聊天还没有可记录的剧情，无需重试。',
+    interval: '新回复尚未达到整理间隔，达到后将自动整理，无需重试。',
+    'no-work': '剧情已全部记录，无需重试。',
+    storage: '酒馆仍未确认保存，未执行重试。请确认酒馆仍在运行、聊天可以正常保存后再重试。',
+    'task-deferred': '任务暂时无法执行（例如正在重新生成回复，或原世界书暂时无法读取），稍后将自动处理。',
+    'scheduler-error': '重试未能启动。请导出本次问题反馈给作者。',
+};
+/** `view.lazy.retry` → one status line under the headline, or null. */
+export function lazyRetryNote(retry) {
+    if (!retry?.state) return null;
+    if (retry.state === 'checking') return { tone: 'busy', text: '正在检查能否重试…' };
+    if (retry.state === 'running') return { tone: 'busy', text: `正在重试：${TASKS[retry.task] ?? '自动处理'}` };
+    if (retry.state === 'completed') return { tone: 'ok', text: `重试完成${TASKS[retry.task] ? `：${TASKS[retry.task]}` : ''}。` };
+    if (retry.state === 'failed') return { tone: 'warn', text: '重试未成功，详见“最近自动处理”。' };
+    return { tone: 'warn', text: RETRY_BLOCKED[retry.reason] ?? '暂时无法重试，请稍后再试。' };
 }

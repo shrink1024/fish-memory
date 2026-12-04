@@ -155,3 +155,25 @@ test('provider SSE formats retain visible and returned reasoning text without in
     const gemini = decodeResponse('data: {"candidates":[{"content":{"parts":[{"text":"推理","thought":true},{"text":"正文"}]}}]}\n\n');
     assert.equal(gemini.messages[0].content, '正文'); assert.equal(gemini.messages[0].reasoning, '推理');
 });
+
+test('wrapped Fish input is attributed only while one matching request is active', async () => {
+    const f = setup(async () => new Response('{}'));
+    const request = { purpose:'initialize', system:'classify archive', input:{ text:'{{name}}' } };
+    const wire = body('external header\nclassify archive\n{"text":"{{name}}"}\nexternal footer');
+    const first = f.capture.register(request);
+    await f.target.fetch(route, wire);
+    const duplicate = f.capture.register(request);
+    await f.target.fetch(route, wire);
+    duplicate.end(); first.end();
+    await f.target.fetch(route, wire);
+    await tick();
+    const [owned, ambiguous, external] = f.store.exportData().records;
+    assert.equal(owned.requestShapeChanged, true);
+    assert.equal(owned.source, '鱼忆');
+    assert.equal(owned.request.messages[0].content, JSON.parse(wire.body).messages[0].content);
+    for (const item of [ambiguous, external]) {
+        assert.equal(item.source, '来源未确认');
+        assert.equal(item.requestShapeChanged, undefined);
+    }
+    f.capture.dispose();
+});

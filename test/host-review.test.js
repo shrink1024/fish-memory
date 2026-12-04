@@ -62,9 +62,18 @@ test('history window keeps native time counts for timed entries in any active bo
     f.books.global.entries[1] = { uid: 1, sticky: 2, content: 'global sticky' };
     const kept = structuredClone(f.live.chat); await host.filterOutgoingHistory(kept, null, null, 'normal');
     assert.equal(kept.length, 2);
+    assert.equal(await host.previewWindowPreserved({bookName:'main', data:{entries:{}}}, []), true);
     f.books.global.entries = {};
     const filtered = structuredClone(f.live.chat); await host.filterOutgoingHistory(filtered, null, null, 'normal');
     assert.equal(filtered.length, 1);
+    assert.equal(await host.previewWindowPreserved({bookName:'main', data:{entries:{}}}, []), false);
+    await host.filterOutgoingHistory(filtered, null, null, 'normal');
+    host.clearPlan();
+    assert.equal(host.windowStatus().omittedCount, 1);
+    const oldChat = f.live.chatId;
+    f.live.chatId = 'another-chat';
+    assert.equal(host.windowStatus().omittedCount, 0);
+    f.live.chatId = oldChat;
     assert.equal(f.live.chat.length, 2);
 });
 
@@ -135,4 +144,15 @@ test('dedicated transport refuses truncated responses instead of passing partial
     await assert.rejects(generateAuxiliary({ params: { purpose: 'maintain', input: '{}' }, context: { mainApi: 'openai', chatCompletionSettings: {} },
         script: { extractMessageFromData() { assert.fail('must reject first'); } }, openai: { getChatCompletionModel: () => 'test', createGenerationParameters: async () => ({ generate_data: {} }) },
         fetchImpl: async () => ({ ok: true, json: async () => ({ choices: [{ finish_reason: 'length', message: { content: '{"broken":' } }] }) }) }), /长度|截断|上限/);
+});
+
+test('D40 refused source rows reach native world info with the original content and switches',async()=>{
+    const f=fixture(),host=await createSillyTavernHost(f.deps),at=host.snapshot();
+    const rows=[{uid:1,constant:true},{uid:2,key:['trigger']},{uid:3,disable:true}].map(r=>({...r,world:'main',content:'原文'+r.uid,cooldown:2,probability:45}));
+    const entries=rows.map(r=>({id:'source:main:'+r.uid,source:{uid:r.uid,book:'main'},status:'deferred',scanBlocked:true,enabled:false,segments:[{text:'替换文本'}]}));
+    host.setPlan({chatId:at.chatId,dynamicEntries:entries,selectedIds:[]});
+    const originals=structuredClone(rows),data={characterLore:[...rows]};
+    host.applyWorldInfoEntries(data);
+    assert.deepEqual(data.characterLore,originals);
+    assert.ok(data.characterLore.every((row,i)=>row===rows[i]));
 });

@@ -6,7 +6,7 @@ import { clone } from '../core/util.js';
 import { encodeSelectionInput } from './selection-codec.js';
 import { entryText, scopeSummary, readableScopes, canCompactEntry, GLOBAL_SCOPE } from '../core/state.js';
 import { frontCatalog, maintenanceView, hasProtectedReferences } from '../core/views.js';
-import { INITIALIZE, ALIGN_STRATEGY, MAINTAIN, MAINTAIN_REWRITE, SELECT, COMPACT } from './prompts.js';
+import { INITIALIZE, ALIGN_STRATEGY, MAINTAIN, MAINTAIN_REWRITE, SELECT, SELECT_OUTPUT, COMPACT } from './prompts.js';
 
 export const INITIALIZATION_BATCH_ITEMS = 24;
 export const isReadableMessage = message => !message.regexSkipped && (!message.hidden || message.hiddenBy === 'dynamic-world-memory');
@@ -78,7 +78,7 @@ export function selectRequest(save, messages, { eligible = () => true, selection
     messages = messages.filter(isReadableMessage);
     // Entries the program already sends this turn (author triggers) count as constant.
     const catalog = frontCatalog(save, eligible, save.data.scopeContext, messages.map(m => m.key)).map(e => forced.includes(e.id) ? { ...e, constant: true } : e);
-    return { purpose: 'select', system: SELECT,
+    return { purpose: 'select', system: SELECT, tail: [{role:'user', content:SELECT_OUTPUT}],
         input: encodeSelectionInput({ strategy: save.data.strategy, summary: [...readableScopes(save.data.scopeContext)].map(scopeId => { const text = scopeSummary(save.data, scopeId); return text ? (scopeId === GLOBAL_SCOPE ? text : `【范围 ${scopeId}】\n${text}`) : ''; }).filter(Boolean).join('\n\n'),
             scopeContext: { activeScopeId: save.data.scopeContext?.activeScopeId ?? GLOBAL_SCOPE, requestedScopeIds: save.data.scopeContext?.requestedScopeIds ?? [] }, selectionLimit, selectionChars, catalog,
             ...(observedState ? { observedState } : {}), ...(authorGuidance ? { authorGuidance } : {}),

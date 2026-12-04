@@ -8,10 +8,11 @@ import { LazyAutomation } from './lazy-mode.js';
 import { savedCapacityPercent } from '../core/storage-codec.js';
 import { assertSourceCapacity } from '../core/capacity.js';
 import { classificationPieces, joinClassifications } from '../agents/classification-pieces.js';
+import { buildExportReuse, isFishWorldbook } from '../core/export-reuse.js';
 import { exportMemoryWorldbook, parseSupplementaryMemory } from '../core/transfer.js';
 import { applicationSnapshot, APPLICATION_SCAN, validateApplicationSelection, validateApplicationPositions, selectedApplicationEntries, applyPresetApplication } from '../agents/preset-application.js';
 import { throwIfAborted, combineSignals } from '../platform/abort.js';
-import { sourceBookChanges, nativeSwitchOverlay, sourceMatches } from '../core/source-book.js';
+import { isDatabaseExport, excludeExport, sourceBookChanges, nativeSwitchOverlay, sourceMatches } from '../core/source-book.js';
 import { presetSnapshot, PREFERENCE_SCAN, validatePreferenceCandidates, selectedPreferences, applyAuxiliaryPreferences } from '../agents/preset-preferences.js';
 import { MemoryStore } from '../core/store.js';
 import { sha256Fingerprint } from '../core/content-hash.js';
@@ -22,8 +23,8 @@ import { clone, invariant, uid, isPrefix, SerialQueue } from '../core/util.js';
 import { planWindow } from '../core/window.js';
 import { maintenanceFocus, triggeredIds, applyGate } from '../core/focus.js';
 import { applyMaintenance, compactionMeasure } from '../core/operations.js';
-import { AgentClient, compatibleConnection, listModels, untilAborted, serializeAgentInput, requestMessages, REASONING_EFFORTS, blockedResponse } from '../agents/client.js';
-import { classifyEntries, classifyOrDefer, scanBudget, alignStrategy, maintain, select, compact, mergeSourceUpdates } from '../agents/tasks.js';
+import { AgentClient, auxiliaryFailureReason, compatibleConnection, listModels, untilAborted, serializeAgentInput, requestMessages, REASONING_EFFORTS, blockedResponse } from '../agents/client.js';
+import { blockedEntry, classifyEntries, classifyOrDefer, alignStrategy, maintain, select, compact, mergeSourceUpdates } from '../agents/tasks.js';
 import { prescan, scriptOnly, DEFERRED } from '../agents/prescan.js';
 import { discoverRules, compileRules, applyRules, evaluateRules } from '../rules/index.js';
 import { createTraceStore } from '../diagnostics/trace-store.js';
@@ -64,7 +65,7 @@ export class Controller {
     #lazyDeferredTurn = false;
     #lazyCapacityCache = new WeakMap();
     #lazyCapacityAttempt = null;
-    #listeners = new Set();
+    #listeners = new Map();
     #epoch = 0;
     #abort = new AbortController();
     #maintenance = null;
@@ -114,6 +115,7 @@ export class Controller {
     // The main book as last read; its live switches steer selection (see nativeSwitchOverlay).
     #extraBooks = {};
     #nativeRaw = null;
+    #retryFeedback = null;
     #storyRevision = 0;
     #maintenancePrefix = null;
     #storyDirty = false;
@@ -185,10 +187,12 @@ export class Controller {
             let progressAt = 0;
             const onProgress = progress => {
                 if (epoch !== this.#epoch || !this.settings.auxiliaryStream || request.signal?.aborted) return;
-                if (progress.phase === 'recv' && Date.now() - progressAt < 250) return;
-                progressAt = Date.now(); this.#streamTask = { id: taskId, title: request.purpose, mode: 'stream', ...progress }; this.#notify();
+                const previous = this.#streamTask?.id === taskId ? this.#streamTask : {};
+                this.#streamTask = {...previous, id:taskId, title:request.purpose, mode:'stream', ...progress};
+                if (progress.phase === 'recv' && previous.receiveState === progress.receiveState && Date.now() - progressAt < 250) return;
+                progressAt = Date.now(); this.#notify();
             };
-            if (this.settings.auxiliaryStream) onProgress({ phase: 'send', chars: 0 });
+            if (this.settings.auxiliaryStream) onProgress({phase:'send',chars:0,reasoningChars:0,receivedBytes:0,receiveState:'waiting'});
             const serializedInput = serializeAgentInput(request.input);
             const automatic=this.#lazy?.task?clone(this.diagnostics.lazy):null;
             let trace = this.host.traceCapture?.register({ ...request, input: serializedInput, automatic });
@@ -230,7 +234,9 @@ export class Controller {
                 trace?.end();
                 return accepted;
             } catch (error) {
-                if (epoch === this.#epoch && this.#streamTask?.id === taskId) this.#streamTask = { ...this.#streamTask, phase: 'failed', fault: error.dwmStreamFault ?? 'invalid' };
+                if (epoch === this.#epoch && this.#streamTask?.id === taskId) this.#streamTask = { ...this.#streamTask, phase: 'failed', stopped: error.dwmCancelled === true, fault: error.dwmStreamFault ?? 'invalid' };
+                metric.failureReason = auxiliaryFailureReason(error);
+                if (this.#streamTask?.id === taskId) metric.reasoningChars = this.#streamTask.reasoningChars;
                 metric.error = redactDiagnosticSecrets(String(error.message ?? error)).slice(0, 500);
                 metric.outcome = error.dwmYielded ? 'yielded' : error.dwmCancelled ? 'stopped' : error.name === 'AbortError' ? 'cancelled' : 'error';
                 trace?.end(error);
@@ -412,8 +418,11 @@ export class Controller {
         for (const entry of Object.values(view.data.entries)) if (entry.kind === 'event') entry.enabled = false;
         return view;
     }
+    #excludeDatabaseEntries(save, raw = this.#nativeRaw, extra = this.#extraBooks) {
+        return save?.preferences?.excludeDatabaseExports ? nativeSwitchOverlay(save, raw, extra, { applySwitches: false }) : save;
+    }
     #guarded(save) {
-        const copy = clone(save);
+        const copy = clone(this.#excludeDatabaseEntries(save));
         copy.data.entries = Object.fromEntries(applyRules(Object.values(copy.data.entries), this.compiledRules).entries.map(e => [e.id, e]));
         return copy;
     }
@@ -559,11 +568,50 @@ export class Controller {
         return {executed:true,enabled};
     }
     async lazyRetry() {
-        await this.#lazy.running;
-        // Explicit resume also releases requestStop's background pause, so a
-        // stopped maintenance task remains eligible for the forced plan.
-        this.#autoPostPaused=false;this.#pausedPostKeys.clear();
-        return this.#lazy.kick({force:true});
+        const epoch = this.#epoch, store = this.store;
+        const blocked = () => {
+            const at = this.host.snapshot();
+            if (!this.settings.lazyMode) return 'mode-off';
+            if (!at.chatId || !at.bookName || at.group || !store || !this.#loadedTarget) return 'chat-unavailable';
+            if (this.store !== store || this.#epoch !== epoch || at.chatId !== store.state.chatId) return 'context-changed';
+            if (this.#sourceRebound(at)) return 'source-rebound';
+            if (!this.#enabled()) return 'memory-off';
+            if (this.#activities.size || this.#initializing || this.#maintenance || this.#compacting
+                || this.#lazy.task || this.#nativeBypass || at.generating) return 'busy';
+            if (store.state.data.scopeContext?.deferPost) return 'scope-pending';
+            if (!at.templateEnabled) return 'template-unavailable';
+            if (['raw','tavern'].includes(this.connectionMode) && this.host.auxiliaryReadiness?.()?.ready === false) return 'connection-unavailable';
+            if (!at.messages.length || !store.state.initialized && !at.messages.some(m=>m.role!=='system' && (m.regexSkipped || String(m.content??'').trim()))) return 'empty-history';
+            return null;
+        };
+        if (this.#retryFeedback?.state === 'checking') return {executed:false,reason:'busy'};
+        const publish = result => {
+            if (epoch === this.#epoch && this.store === store) {
+                this.#retryFeedback = {state:result.executed ? result.outcome : 'blocked', ...result};
+                this.#notify();
+            }
+            return result;
+        };
+        let reason = blocked();
+        if (reason) return publish({executed:false,reason});
+        this.#retryFeedback = {state:'checking'}; this.#notify();
+        try {
+            await this.#lazy.running;
+            reason = blocked();
+            if (reason) return publish({executed:false,reason});
+            this.#autoPostPaused=false;this.#pausedPostKeys.clear();
+            const result = await this.#lazy.kick({force:true});
+            if (epoch !== this.#epoch || this.store !== store) return {executed:false,reason:'context-changed'};
+            if (!result.executed && result.reason === 'no-work') {
+                const at = this.host.snapshot();
+                const waiting = store.state.processed.length < at.messages.length && this.#maintenanceSchedule(at).waiting;
+                return publish({...result, reason:blocked() ?? (waiting ? 'interval' : 'no-work')});
+            }
+            return publish(result);
+        } catch (error) {
+            this.diagnostics.lazyError = error.kind ?? error.name ?? 'unknown';
+            return publish({executed:false,reason:'scheduler-error'});
+        }
     }
     async lazyIgnore() {
         invariant(this.settings.lazyMode && !this.#activities.size, '请等待任务结束后处理');
@@ -596,7 +644,9 @@ export class Controller {
         const connection=['raw','tavern'].includes(this.connectionMode)?this.host.auxiliaryReadiness?.():null;
         const waitingReason=!this.store?'等待聊天载入':!snapshot.templateEnabled?templateHint(snapshot.templateStatus):connection?.ready===false?connection.reason??'等待辅助连接就绪':null;
         const ignored=new Set(state.ignored??[]);
-        return {enabled:Boolean(this.settings.lazyMode),status:{
+        const retryFeedback = this.#retryFeedback?.state === 'checking' && task
+            ? {state:'running',task} : this.#retryFeedback;
+        return {enabled:Boolean(this.settings.lazyMode),retry:clone(retryFeedback),status:{
             state:rebound&&!active?'needs-attention':task&&state.failures?.[task]?'retrying':({init:'building',initialize:'building',maintain:'maintaining',sync:'syncing',compact:'compacting'}[task??active?.kind]??(stoppedTask?'stopped':retry||Object.values(state.failures??{}).some(f=>['connection','output'].includes(f.reason)&&f.attempts===4)?'waiting-retry':!this.store?.state.initialized?'building':'ready')),
             stage:history?{index:3,total:3,label:'history'}:stages?.books?{index:stages.books.done===stages.books.total?2:1,total:3,label:stages.books.done===stages.books.total?'strategy':'classify'}:null,
             batch:history??stages?.books??null,nextRetryAt:retry?new Date(retry.nextRetryAt).toISOString():null,
@@ -746,11 +796,18 @@ export class Controller {
         }).finally(() => { if (this.#autoInitTask === task) this.#autoInitTask = null; });
         return task.promise;
     }
+    #visibleActivities() {
+        return [...this.#activities.values()].filter(activity => activity.isCurrent())
+            .sort((a, b) => Number(b.kind === 'select') - Number(a.kind === 'select') || b.startedAt - a.startedAt)
+            .map(({ id, kind, label, startedAt, phase, cancellable, stopLabel, hint }) => ({ id, kind, label, startedAt, phase, cancellable, stopLabel, hint }));
+    }
     uiStatus() {
-        const view = this.view();
-        return { chatId: view.chatId, enabled: view.enabled, initialized: Boolean(view.save?.initialized),
-            activity: view.activity, status: view.status, error: view.error, pendingCount: view.diagnostics.pendingCount, eligiblePendingCount:view.maintenance.eligiblePendingCount,retainedPendingCount:view.maintenance.retainedPendingCount,
-            autoPostPaused: view.autoPostPaused, initialization: view.initialization, lazy: view.lazy };
+        const snapshot = this.host.statusSnapshot?.() ?? this.host.snapshot(), maintenance = this.#maintenanceSchedule(snapshot);
+        return { chatId:snapshot.chatId, enabled:this.#enabled(), initialized:Boolean(this.store?.state.initialized),
+            activity:this.#visibleActivities()[0] ?? null, status:this.status, error:this.error,
+            pendingCount:Math.max(0, snapshot.messages.length - (this.store?.state.processed.length ?? 0)),
+            eligiblePendingCount:maintenance.eligiblePendingCount, retainedPendingCount:maintenance.retainedPendingCount,
+            autoPostPaused:this.#autoPostPaused, initialization:clone(this.#autoInitialization), lazy:this.#lazyView(snapshot) };
     }
     claimActivity({ owner, chatId }) {
         invariant(typeof owner === 'string' && owner.length > 0 && owner.length <= 100, '状态栏 owner 无效');
@@ -912,11 +969,12 @@ export class Controller {
     }
     view() {
         const snapshot = this.host.statusSnapshot?.() ?? this.host.snapshot(), preset = this.#preset(), application = this.#application();
-        const activities = [...this.#activities.values()].filter(activity => activity.isCurrent())
-            .sort((a, b) => Number(b.kind === 'select') - Number(a.kind === 'select') || b.startedAt - a.startedAt)
-            .map(({ id, kind, label, startedAt, phase, cancellable, stopLabel, hint }) => ({ id, kind, label, startedAt, phase, cancellable, stopLabel, hint }));
+        const activities = this.#visibleActivities();
         return { inventoryEditing:this.inventoryEditState(this.store?.state.data.scopeContext?.activeScopeId??GLOBAL_SCOPE), economy: {active:this.settings.economyMode,bundleKeys:Object.keys(ECONOMY_BUNDLE),restore:clone(this.settings.economyRestore??null)}, selectionReuse: {mode:this.settings.rerollSelection,forceNext:this.#selectionReuse.forced,lastSource:this.diagnostics.lastPlan?.selectionSource??null}, lazy: this.#lazyView(snapshot), chatId: snapshot.chatId, status: this.status, error: this.error, progress: clone(this.progress), settings: clone(this.settings),
             summaryEditing: snapshot.chatId === this.store?.state?.chatId ? this.summaryEditState(this.store?.state?.data.scopeContext?.activeScopeId) : null,
+            refusedScanEntries: this.#refusedScanEntries(snapshot).map(({id, title, source}) => ({id, title, book:source.book, uid:source.uid})),
+            databaseExports: {excluded:this.store?.state?.preferences?.excludeDatabaseExports === true,
+                candidates:(this.#nativeRaw ?? []).filter(isDatabaseExport).map(e=>({uid:e.uid,title:e.comment}))},
             activity: activities[0] ?? null, activities, autoPostPaused: this.#autoPostPaused,
             rollback:this.store?.state?.chatId===snapshot.chatId?clone(this.store.lastRollback??null):null,
             initialization: clone(this.#autoInitialization), sourceChanges: clone(this.#sourceChangesView(snapshot)),
@@ -961,12 +1019,21 @@ export class Controller {
             mvu: clone(this.mvu), diagnostics: { ...clone(this.diagnostics), memory: memoryMetrics(this.store?.state),
                 pendingCount: Math.max(0, snapshot.messages.length - (this.store?.state.processed.length ?? 0)) } };
     }
-    subscribe(listener) { this.#listeners.add(listener); return () => this.#listeners.delete(listener); }
-    #notify() { for (const fn of this.#listeners) fn(this.view()); }
+    subscribe(listener, { signalOnly = false } = {}) {
+        this.#listeners.set(listener, signalOnly);
+        return () => this.#listeners.delete(listener);
+    }
+    #notify() {
+        for (const [listener, signalOnly] of this.#listeners) {
+            if (signalOnly) listener();
+            else listener(this.view());
+        }
+    }
     #state(status, error = '') {
         this.status = status; this.error = redactDiagnosticSecrets(typeof error === 'string' ? error : String(error?.message ?? ''));
-        this.errorInfo = this.error ? { kind: error?.dwmBlocked ? 'filter' : error?.dwmEntryError ? 'oversize' : error?.kind ?? 'unknown',
+        this.errorInfo = this.error ? { kind: error?.dwmStorage ? (error.kind ?? 'storage') : error?.dwmEntryError ? 'oversize' : auxiliaryFailureReason(error) ?? error?.kind ?? 'unknown',
             ...(error?.dwmRollbackFailed?{action:'rollback'}:{}),
+            ...(error?.dwmStorageReason?{storageReason:error.dwmStorageReason}:{}),
             ...(error?.dwmStorageFormat ? {storageFormat:error.dwmStorageFormat} : {}), ...(error?.httpStatus ? {status:error.httpStatus} : {}), ...(error?.blockReason ? {code:error.blockReason} : {}), ...(error?.dwmEntryError ? {entry:error.dwmEntryError} : {}) } : null;
         this.#notify();
     }
@@ -1046,7 +1113,7 @@ export class Controller {
         this.#entryProposal = null;
         this.#autoInitialization = null;
         this.#initializationSourceFingerprint = ''; this.#initializationContextFingerprint = ''; this.#initializationClassificationFingerprint = '';
-        this.#epoch++; this.#streamTask = null; this.scanStages = null; this.sourceSync = null; this.#extraBooks = {}; this.store = null; this.#maintenance = null; this.#initializing = false;
+        this.#epoch++; this.#retryFeedback = null; this.#nativeRaw = null; this.#streamTask = null; this.scanStages = null; this.sourceSync = null; this.#extraBooks = {}; this.store = null; this.#maintenance = null; this.#initializing = false;
         this.#autoPostPaused = false;
         this.#pausedPostKeys.clear();
         this.#selectionReuse.clear(); this.#storyTask = null;
@@ -1235,6 +1302,19 @@ export class Controller {
         this.#connectionProfiles = profiles;
         this.#notify();
     }
+    databaseExportsExcluded(chatId) {
+        return this.store?.state?.chatId === chatId && this.#enabled() && this.store.state.preferences?.excludeDatabaseExports === true;
+    }
+    async setDatabaseExportExclusion(enabled) {
+        invariant(typeof enabled === 'boolean' && this.store?.state && !this.view().activity, 'database-exclusion:busy');
+        const store=this.store, snapshot=this.host.snapshot();
+        invariant(snapshot.chatId===store.state.chatId && snapshot.bookName===store.state.bookName,'database-exclusion:changed');
+        await store.setDatabaseExportExclusion(enabled);
+        if (store !== this.store || snapshot.chatId !== this.host.snapshot().chatId) return;
+        this.#selectionReuse.invalidate();this.host.clearPlan();
+        await this.#loadRules();this.#notify();
+        return {executed:true,excluded:enabled};
+    }
     async setSaveEnabled(enabled) {
         invariant(this.store, '请等待当前存档载入完成');
         const epoch = this.#epoch, chatId = this.host.snapshot().chatId;
@@ -1353,7 +1433,7 @@ export class Controller {
     #appliedRequestInputs(store) {
         const preferences = store === this.store ? this.#auxiliaryPreferences() : [];
         const application = store === this.store ? this.#applicationEntries().map(({ id, role, position, content }) => ({ id, role, position, content })) : [];
-        return { appliedPreferences: preferences, appliedPreset: application, batchChars: this.settings.sourceBatchChars };
+        return { ...(store.state.preferences?.excludeDatabaseExports ? {excludeDatabaseExports:true} : {}), appliedPreferences: preferences, appliedPreset: application, batchChars: this.settings.sourceBatchChars };
     }
     #initializationRequestSettings(store) {
         return JSON.stringify(this.#classificationInputs(store));
@@ -1404,6 +1484,11 @@ export class Controller {
                 await this.#saveActivity(activity, () => targetStore.updatePreferences({ autoInitialization: { attemptedAt: new Date().toISOString() } }));
             }
             const raw = await this.#loadRules(epoch, context.chatId, signal);
+            const marker = this.host.worldbookExportMarker?.(raw);
+            if (!targetStore.state.initialized && marker?.format === 'fish-memory-worldbook') {
+                invariant(isFishWorldbook(marker), 'export-reuse:unsupported-version');
+                return await this.#adoptWorldbook(activity, { bookName:context.bookName }, raw, targetStore.state);
+            }
             const sourceFingerprint = await initializationFingerprint({ raw, rules: this.rules });
             this.#assertActivity(activity);
             this.#initializationSourceFingerprint = sourceFingerprint;
@@ -1414,7 +1499,7 @@ export class Controller {
             this.#initializationContextFingerprint = inputFingerprint;
             const classificationFingerprint = await initializationFingerprint(this.#classificationInputs(targetStore));
             this.#initializationClassificationFingerprint = classificationFingerprint;
-            const entries = raw.filter(e => !this.rules.configEntryUids.includes(e.uid)).map(e => makeSourceEntry(context.bookName, e));
+            const entries = raw.filter(e => !this.rules.configEntryUids.includes(e.uid) && !excludeExport(targetStore.state,e)).map(e => makeSourceEntry(context.bookName, e));
             // Reinitialization retains the explicit external selection, not every row in those books.
             const selectedExtra = new Map(), retainedExternal = new Map(), retainedBases = {};
             for (const entry of [...Object.values(targetStore.state.base.entries), ...Object.values(targetStore.state.data.entries)]) {
@@ -1423,6 +1508,7 @@ export class Controller {
             for (const copy of selectedExtra.values()) {
                 const source = copy.source, book = this.#extraBooks[source.book];
                 const row = Array.isArray(book) ? book.find(e => String(e.uid) === String(source.uid)) : null;
+                if (excludeExport(targetStore.state,row ?? source.metadata)) continue;
                 if (row) { const entry = makeSourceEntry(source.book, row); entry.source.external = true; entries.push(entry); }
                 else {
                     const retained = createEntry(clone(copy)); entries.push(retained); retainedExternal.set(retained.id, retained);
@@ -1479,13 +1565,13 @@ export class Controller {
             // prefix and one slow batch never holds back saving finished ones.
             const wave = this.settings.lazyMode ? 1 : Math.max(1, Math.min(6, Number.isInteger(this.settings.scanConcurrency) ? this.settings.scanConcurrency : 1));
             this.scanStages = { books: {done: checkpoint.classifiedBatches,total:groups.length}, history: null, ...(resetCheckpoint ? {restartNote:'旧扫描断点与当前协议或输入不一致，已重新开始扫描；正式资料保留。'} : {}) };
-            const inFlight = new Map(), budget = scanBudget(this.settings.sourceBatchChars);
+            const inFlight = new Map(), scanOptions = { batchChars: this.settings.sourceBatchChars };
             let nextBatch = checkpoint.classifiedBatches;
             const launch = () => {
                 if (this.settings.lazyMode && (this.#lazyDeferredTurn || this.host.snapshot().generating)) return;
                 while (nextBatch < groups.length && inFlight.size < wave) {
                     const index = nextBatch++;
-                    const request = classifyOrDefer(this.client, groups[index], this.rules.naturalLanguage, signal, budget);
+                    const request = classifyOrDefer(this.client, groups[index], this.rules.naturalLanguage, signal, scanOptions);
                     request.catch(() => {}); // Observed in order below; never an unhandled rejection.
                     inFlight.set(index, request);
                 }
@@ -1541,6 +1627,7 @@ export class Controller {
                 try {
                     await draft.load(context.chatId, context.bookName); assertDraftCurrent();
                     if (!previousDraft) {
+                        draft.state.preferences.excludeDatabaseExports = targetStore.state.preferences?.excludeDatabaseExports === true;
                         draft.state.data.scopeContext = clone(targetStore.state.data.scopeContext ?? null);
                         draft.state.data.messageScopes = clone(targetStore.state.data.messageScopes ?? {});
                         draft.state.data.inventoryEnabled = targetStore.state.data.inventoryEnabled;
@@ -1876,7 +1963,7 @@ export class Controller {
         const gate = liveSave?.initialized ? applyGate(liveSave, snapshot.messages.filter(isReadableMessage), snapshot.userInput, { rules: entry => evaluateRules(compiledRules, entry) })
             : { gated: new Set(), save: liveSave };
         const eligible = entry => scopes.has(entryScope(entry)) && !gate.gated.has(entry.id) && (this.host.previewEligible ? this.host.previewEligible(entry) : entry.enabled);
-        const result = buildPromptPreview({ snapshot, save, selectionSave: gate.save, settings, rules, compiledRules, rawEntries, eligible,
+        const result = buildPromptPreview({ snapshot, save: this.#excludeDatabaseEntries(save, rawEntries, extraBooks), selectionSave: gate.save, settings, rules, compiledRules, rawEntries:rawEntries.filter(e=>!excludeExport(save,e)), eligible,
             connectionMode: this.connectionMode, observedState,
             busy: { initializing: this.#initializing, maintaining: Boolean(this.#maintenance), compacting: this.#compacting } });
         const sourceWarning = '原书已变化：旧基准的前置、后置和记忆注入暂不可用。请先导出聊天 JSONL 备份并重新扫描，或在发送时明确选择按原书发送。';
@@ -1889,11 +1976,34 @@ export class Controller {
         const currentSave = !sourceChanged && save?.chatId === snapshot.chatId && save?.bookName === snapshot.bookName
             && isPrefix(save.processed, snapshot.messages.map(m => m.key)) ? gate.save : null;
         const narration = previewNarration(currentSave, { eligible, compiledRules, configEntryUids: rules.configEntryUids });
+        if (currentSave && narration.input) {
+            const remembered = new Set(currentSave.rememberedKeys ?? []);
+            const window = planWindow(snapshot.messages, currentSave.processed, {
+                enabled:this.#enabled() && settings.windowEnabled && !this.#worldbookOnly() && this.#hasNarrativeMemory(currentSave),
+                recentTurns:settings.recentTurns,canOmit:m=>this.#scopeRemembered(currentSave,m,remembered)
+            });
+            const omitted=new Set(snapshot.messages.flatMap((m,index)=>m.hidden && m.hiddenBy==='dynamic-world-memory'?[index]:[]));
+            for(const action of window) {
+                if(action.hidden) omitted.add(action.index);
+                else omitted.delete(action.index);
+            }
+            if (omitted.size && await this.host.previewWindowPreserved?.(currentSave, rules.configEntryUids)) {
+                omitted.clear();
+            }
+            unchanged();
+            const visible=snapshot.messages.filter((m,i)=>!omitted.has(i) && (!m.hidden || m.hiddenBy==='dynamic-world-memory'));
+            narration.input.historyWindow = {
+                messageCount: visible.length,
+                assistantCount: visible.filter(message => message.role === 'assistant').length,
+                omittedCount: omitted.size,
+                recentTurns: settings.recentTurns,
+            };
+        }
         if (sourceChanged) { narration.status = 'unavailable'; narration.explanation = sourceWarning; }
         else if (!currentSave && save?.initialized) narration.explanation = '保存快照不属于当前聊天或所选剧情；实际发送会先载入或回放，当前不展示旧片段。';
         for (const stage of result.stages) {
             if (stage.input) {
-                const adapted = applyPresetApplication(applyAuxiliaryPreferences({ system: stage.system, input: stage.input }, this.#auxiliaryPreferences()), this.#applicationEntries());
+                const adapted = applyPresetApplication(applyAuxiliaryPreferences({ system: stage.system, input: stage.input, head: stage.head, tail: stage.tail }, this.#auxiliaryPreferences()), this.#applicationEntries());
                 stage.system = adapted.system; stage.input = adapted.input;
                 if (adapted.head) stage.head = adapted.head;
                 if (adapted.tail) stage.tail = adapted.tail;
@@ -2208,10 +2318,11 @@ export class Controller {
             }
             const rawFingerprint = await initializationFingerprint(raw);
             const config = new Set(book === state.bookName ? this.rules.configEntryUids.map(String) : []);
-            const current = new Map(raw.filter(entry => !config.has(String(entry.uid))).map(entry => [String(entry.uid), entry]));
+            const excludedUids = new Set(raw.filter(e=>excludeExport(state,e)).map(e=>String(e.uid)));
+            const current = new Map(raw.filter(entry => !config.has(String(entry.uid)) && !excludedUids.has(String(entry.uid))).map(entry => [String(entry.uid), entry]));
             const bySource = entries => new Map(Object.values(entries).filter(entry => entry.source?.book === book).map(entry => [String(entry.source.uid), entry]));
             const live = bySource(state.data.entries), baseline = bySource(state.base.entries);
-            const removed = (book === state.bookName ? [...new Set([...live.keys(), ...baseline.keys()])] : []).filter(uid => !current.has(uid))
+            const removed = (book === state.bookName ? [...new Set([...live.keys(), ...baseline.keys()])] : []).filter(uid => !current.has(uid) && !excludedUids.has(uid) && !excludeExport(state,(live.get(uid) ?? baseline.get(uid)).source?.metadata))
                 .map(uid => (live.get(uid) ?? baseline.get(uid)).id);
             const base = {}, data = {}, classify = [], textChanged = new Map(), pendingHeld = {}, existingHeld = [];
             for (const [uid, entry] of current) {
@@ -2224,6 +2335,15 @@ export class Controller {
                 const sameText = (used ?? old).source.original === (entry.content ?? '');
                 const sameMeta = JSON.stringify((used ?? old).source.metadata) === JSON.stringify(entry);
                 if (sameText && sameMeta && old.source.original === used?.source.original) continue;
+                if (used?.scanBlocked && used.status === DEFERRED && entryText(used) === used.source.original) {
+                    const original = makeSourceEntry(book, entry);
+                    if (used.source.external) original.source.external = true;
+                    const deferred = blockedEntry(original);
+                    deferred.source.baselineSegments = clone(deferred.segments);
+                    base[used.id] = deferred;
+                    data[used.id] = { ...deferred, ...keepTier(used), scopeId:used.scopeId, version:used.version + 1 };
+                    continue;
+                }
                 if (sameText && used?.status === DEFERRED && !entry.disable) {
                     // Skipped while disabled at scan time; classify now that it is on.
                     classify.push(makeSourceEntry(book, entry));
@@ -2246,11 +2366,11 @@ export class Controller {
             const { settled, pending } = prescan(classify);
             const classified = [...settled.values()];
             const groups = batches(pending, this.settings.sourceBatchChars, entryText, INITIALIZATION_BATCH_ITEMS);
-            const budget = scanBudget(this.settings.sourceBatchChars);
+            const scanOptions = { batchChars: this.settings.sourceBatchChars };
             for (let i = 0; i < groups.length; i++) {
                 this.#assertSourceBinding();
                 this.#updateActivity(activity, { label: `扫描变化条目 ${i + 1}/${groups.length}` });
-                const result = await classifyOrDefer(this.client, groups[i], this.rules.naturalLanguage, signal, budget);
+                const result = await classifyOrDefer(this.client, groups[i], this.rules.naturalLanguage, signal, scanOptions);
                 this.#assertActivity(activity);
                 this.#assertSourceBinding();
                 classified.push(...result.entries);
@@ -2318,6 +2438,77 @@ export class Controller {
         invariant(this.store?.state.initialized && !this.#initializing && !this.view().activity, '请等待当前任务完成后导出');
         return exportMemoryWorldbook(this.store.snapshot());
     }
+    async reuseWorldbookPreview(bookName) {
+        const at = this.host.snapshot(), store = this.store;
+        invariant(store && !store.state.initialized, 'export-reuse:requires-new-chat');
+        const current = () => invariant(this.store === store && !store.state.initialized
+            && this.host.snapshot().chatId === at.chatId && this.host.snapshot().bookName === at.bookName, 'export-reuse:save-changed');
+        if (bookName === undefined) {
+            const books = await this.host.listWorldbooks?.() ?? [at.bookName];
+            current();
+            return {books:books.map(book => typeof book === 'string' ? {name:book} : book)};
+        }
+        invariant(typeof bookName === 'string' && bookName.length, 'export-reuse:source');
+        const rows = await this.host.loadWorldbook(bookName);
+        current();
+        return {bookName, count:rows.length, reusable:isFishWorldbook(this.host.worldbookExportMarker?.(rows))};
+    }
+    async reuseExportedWorldbook(source) {
+        const previous = this.store?.state;
+        invariant(previous && !previous.initialized, 'export-reuse:requires-new-chat');
+        invariant(!this.#activities.size && !this.#initializing && !this.host.snapshot().generating
+            && !previous.data.scopeContext?.deferPost, 'export-reuse:busy');
+        invariant((typeof source?.text === 'string') !== (typeof source?.bookName === 'string'), 'export-reuse:source');
+        this.#assertSourceBinding();
+        this.#initializing = true;
+        const activity = this.#beginActivity('initialize', '正在读取角色世界书');
+        try {
+            const primary = await this.#loadRules(activity.epoch, activity.chatId, activity.signal);
+            return await this.#adoptWorldbook(activity, source, primary, previous);
+        } finally {
+            if (activity.epoch === this.#epoch) { this.#initializing = false; this.progress = null; }
+            this.#endActivity(activity);
+        }
+    }
+    async #adoptWorldbook(activity, source, primary, previous) {
+        const store = this.store, main = previous.bookName;
+        const current = () => {
+            this.#assertActivity(activity);
+            invariant(this.store === store && store.state === previous && this.host.snapshot().bookName === main
+                && !this.host.snapshot().generating && !previous.data.scopeContext?.deferPost, 'export-reuse:save-changed');
+        };
+        current();
+        const boundExport = source.bookName === main;
+        const selected = source.bookName && !boundExport ? await this.host.loadWorldbook(source.bookName) : primary;
+        current();
+        const marker = this.host.worldbookExportMarker?.(selected);
+        if (source.bookName) invariant(isFishWorldbook(marker), 'export-reuse:not-fish-export');
+        const document = source.text ?? { entries:selected, fishMemoryExport:marker };
+        const fingerprint = (rows, book) => initializationFingerprint({ rows, marker:this.host.worldbookExportMarker?.(rows) ?? null, book });
+        const mainStamp = await fingerprint(primary, main);
+        const selectedStamp = source.bookName && !boundExport ? await fingerprint(selected, source.bookName) : null;
+        const baseline = {...previous, preferences:clone(previous.preferences)};
+        delete baseline.initializationCheckpoint;
+        const prepared = await buildExportReuse({ document, primary, primaryMarker:this.host.worldbookExportMarker?.(primary), boundExport, save:baseline }, activity.signal, (done,total) => {
+            if (activity.epoch === this.#epoch) {
+                this.progress = { stage:'export-reuse', done, total }; this.#notify();
+            }
+        });
+        current();
+        invariant(mainStamp === await fingerprint(await this.host.loadWorldbook(main), main), 'export-reuse:source-changed');
+        if (selectedStamp) invariant(selectedStamp === await fingerprint(await this.host.loadWorldbook(source.bookName), source.bookName), 'export-reuse:source-changed');
+        current();
+        this.#updateActivity(activity, {phase:'saving', cancellable:false, label:'正在保存已完成的结果'});
+        await store.adoptExport(prepared, previous, current);
+        this.#assertActivity(activity);
+        this.#lazyCapacityCache.set(store.state, prepared.capacityPercent);
+        this.host.clearPlan();
+        this.sourceChanges = prepared.sourceChanges;
+        // The enclosing activity publishes the completed state once, after its saving phase ends.
+        this.#autoInitialization = null;
+        this.status = '可用'; this.error = ''; this.errorInfo = null;
+        return {executed:true, count:prepared.count, preservedNative:prepared.preservedNative};
+    }
     async extraBookPreview(name) {
         invariant(this.store?.state.initialized, '请先完成初始化');
         const epoch = this.#epoch, chatId = this.host.snapshot().chatId, main = this.store.state.bookName;
@@ -2330,7 +2521,7 @@ export class Controller {
         invariant(name !== main && books.some(b => (typeof b === 'string' ? b : b.name) === name), '请选择其他来源世界书');
         const raw = await this.host.loadWorldbook(name); this.#assertCurrent(epoch, chatId);
         const entries = Object.values(this.store.state.data.entries), names = new Set(entries.map(e => e.title));
-        const rows = raw.map(row => {
+        const rows = raw.filter(row=>!excludeExport(this.store.state,row)).map(row => {
             const title = String(row.comment || `条目 ${row.uid}`), content = row.content ?? '', id = sourceId(name, row.uid);
             const flag = entries.some(e => e.id === id) ? 'added' : title.includes('[DWM Rules]') || typeof content === 'string' && scriptOnly(content) ? 'script'
                 : typeof content !== 'string' || content.length > 10000000 || title.length > 500 ? 'toolong' : names.has(title) ? 'dup' : row.disable ? 'off' : '';
@@ -2356,10 +2547,10 @@ export class Controller {
                 return createEntry({...e,enabled:true}); // Explicitly selected disabled rows are classified, then restored to off.
             });
             assertSourceCapacity(store.state, entries);
-            const groups = batches(entries,this.settings.sourceBatchChars,entryText,INITIALIZATION_BATCH_ITEMS), budget = scanBudget(this.settings.sourceBatchChars);
+            const groups = batches(entries,this.settings.sourceBatchChars,entryText,INITIALIZATION_BATCH_ITEMS), scanOptions = { batchChars: this.settings.sourceBatchChars };
             for (let index=0; index<groups.length; index++) {
                 this.#updateActivity(activity,{label:`扫描并加入 ${index+1}/${groups.length}`});
-                const result = await classifyOrDefer(this.client,groups[index],this.rules.naturalLanguage,activity.signal,budget); this.#assertActivity(activity);
+                const result = await classifyOrDefer(this.client,groups[index],this.rules.naturalLanguage,activity.signal, scanOptions); this.#assertActivity(activity);
                 const current = await this.host.loadWorldbook(name); this.#assertActivity(activity);
                 invariant(await initializationFingerprint(current) === preview.snapshot, '来源世界书已变化，已加入批次保留，请重新预览');
                 refused.push(...result.blocked);
@@ -2376,7 +2567,7 @@ export class Controller {
             const message=`已加入 ${added.length} 条${refused.length ? `；${refused.length} 条未通过扫描，未加入` : ''}`;this.#state(message);
             return {executed:true,added,refused,message};
         } catch(error) {
-            if (this.store===store) this.#state(`加入未完成，已加入 ${added.length} 条的批次保留`,activity.signal.aborted ? '' : error.message);
+            if (this.store===store) this.#state(`加入未完成，已加入 ${added.length} 条的批次保留`,activity.signal.aborted ? '' : error);
             throw error;
         } finally { this.#endActivity(activity); }
     }
@@ -2402,6 +2593,79 @@ export class Controller {
             this.#state('补充记忆已导入；重复的同名同正文条目已跳过');
         } finally { this.#endActivity(activity); }
     }
+    #refusedScanEntries(snapshot) {
+        const state = this.store?.state;
+        if (!state?.initialized || state.chatId !== snapshot.chatId || state.bookName !== snapshot.bookName) return [];
+        return Object.values(state.data.entries).filter(entry =>
+            entry.scanBlocked && entry.status === DEFERRED && entry.source && !excludeExport(state, entry.source.metadata));
+    }
+    async rescanRefusedEntries() {
+        const store = this.store;
+        invariant(store?.state.initialized && !this.#activities.size && !this.#initializing, 'refused-scan:busy');
+        invariant(store.state.chatId === this.host.snapshot().chatId, 'refused-scan:changed');
+        this.#assertSourceBinding();
+        const activity = this.#beginActivity('classify', '正在扫描世界书');
+        const { epoch, chatId, signal } = activity;
+        try {
+            await this.#loadRules(epoch, chatId, signal);
+            const state = store.state, candidates = this.#refusedScanEntries(this.host.snapshot());
+            const inputs = [], skipped = [], refused = [], base = {}, data = {};
+            const indexSources = () => {
+                const rows = new Map();
+                for (const [book, raw] of [[state.bookName, this.#nativeRaw], ...Object.entries(this.#extraBooks)]) {
+                    for (const row of raw ?? []) rows.set(sourceId(book, row.uid), row);
+                }
+                return rows;
+            };
+            const originals = indexSources(), configs = new Set(this.rules.configEntryUids.map(String));
+            for (const entry of candidates) {
+                const { book, uid } = entry.source, raw = originals.get(entry.id);
+                if (!raw || excludeExport(state, raw) || (book === state.bookName && configs.has(String(uid)))
+                    || state.sourceHeld?.[entry.id] || entryText(entry) !== entry.source.original) {
+                    skipped.push(entry.id); continue;
+                }
+                const input = makeSourceEntry(book, raw);
+                if (entry.source.external) input.source.external = true;
+                inputs.push(input);
+            }
+            const connection = this.#connectionToken, requestSettings = JSON.stringify(this.#appliedRequestInputs(store));
+            const conditions = JSON.stringify(this.rules);
+            const verify = () => {
+                this.#assertActivity(activity); this.#assertSourceBinding();
+                invariant(store === this.store && store.state === state && connection === this.#connectionToken && conditions === JSON.stringify(this.rules)
+                    && requestSettings === JSON.stringify(this.#appliedRequestInputs(store)), 'refused-scan:changed');
+            };
+            const groups = batches(inputs, this.settings.sourceBatchChars, entryText, INITIALIZATION_BATCH_ITEMS);
+            for (const [index, group] of groups.entries()) {
+                verify();
+                this.progress = {stage:'refused-scan', done:index, total:groups.length};
+                this.#notify();
+                const result = await classifyOrDefer(this.client, group, this.rules.naturalLanguage, signal, {batchChars:this.settings.sourceBatchChars});
+                verify(); refused.push(...result.blocked);
+                for (const entry of applyRules(result.entries.filter(e => !e.scanBlocked), this.compiledRules).entries) {
+                    const previous = state.data.entries[entry.id];
+                    entry.source.baselineSegments = clone(entry.segments);
+                    base[entry.id] = { ...entry, scopeId:previous.scopeId, status:'confirmed' };
+                    data[entry.id] = { ...previous, ...base[entry.id], ...keepTier(previous), evidence:previous.evidence,
+                        lastEvidence:previous.lastEvidence, evidenceTrimmed:previous.evidenceTrimmed, lineage:previous.lineage,
+                        scanBlocked:false, version:previous.version + 1 };
+                }
+            }
+            const scanned = Object.keys(data);
+            if (scanned.length) {
+                await this.#loadRules(epoch, chatId, signal); verify();
+                const fresh = indexSources();
+                invariant(scanned.every(id => JSON.stringify(originals.get(id)) === JSON.stringify(fresh.get(id))), 'refused-scan:source-changed');
+                await this.#saveActivity(activity, () => store.syncSource({base, data}, {expectedRevision:state.revision}));
+                this.#assertActivity(activity); this.host.clearPlan(); this.#selectionReuse.invalidate();
+                this.sourceChanges = sourceBookChanges(store.state, this.#nativeRaw, this.rules.configEntryUids, this.#extraBooks);
+            }
+            return {executed:inputs.length > 0, scanned, refused, skipped};
+        } finally {
+            if (epoch === this.#epoch) this.progress = null;
+            this.#endActivity(activity);
+        }
+    }
     async setEntryTiers(ids, tier) {
         invariant(this.store?.state.initialized && !this.view().activity && !this.#initializing, '请等待当前任务完成后批量调整');
         invariant(['constant', 'onDemand', 'off'].includes(tier) && Array.isArray(ids) && ids.length > 0 && ids.length <= 1000
@@ -2409,6 +2673,8 @@ export class Controller {
         const store = this.store, entries = ids.map(id => store.state.data.entries[id]);
         invariant(entries.every(Boolean), '部分条目已不存在，请重新选择');
         let items = entries.map(e => ({ id: e.id, expectedVersion: e.version }));
+        const available = this.#excludeDatabaseEntries(store.state).data.entries;
+        invariant(tier === 'off' || ids.every(id => available[id]), 'database-exclusion:entry');
         const pending = tier === 'off' ? [] : entries.filter(e => e.status === DEFERRED);
         const activity = this.#beginActivity('classify', pending.length ? '正在扫描待启用条目' : '正在批量调整档位');
         const refused = new Set();
@@ -2416,9 +2682,9 @@ export class Controller {
             if (pending.length) {
                 await this.#loadRules(activity.epoch, activity.chatId, activity.signal);
                 invariant(!this.sourceChanges.changed, '原世界书已变化，请先同步变化的条目再批量启用');
-                const budget = scanBudget(this.settings.sourceBatchChars);
+                const scanOptions = { batchChars: this.settings.sourceBatchChars };
                 for (const group of batches(pending, this.settings.sourceBatchChars, entryText, INITIALIZATION_BATCH_ITEMS)) {
-                    const result = await classifyOrDefer(this.client, group, this.rules.naturalLanguage, activity.signal, budget);
+                    const result = await classifyOrDefer(this.client, group, this.rules.naturalLanguage, activity.signal, scanOptions);
                     this.#assertActivity(activity);
                     for (const id of result.blocked) refused.add(id);
                     for (const entry of applyRules(result.entries.filter(entry => !refused.has(entry.id)), this.compiledRules).entries) {
@@ -2598,7 +2864,7 @@ export class Controller {
         this.#state('正在扫描此条');
         try {
             await this.#loadRules(activity.epoch, activity.chatId, activity.signal);
-            const entry = this.store.state.data.entries[action.id];
+            const entry = this.#excludeDatabaseEntries(this.store.state).data.entries[action.id];
             invariant(entry?.status === DEFERRED, '条目已变化，请重试');
             const result = await classifyEntries(this.client, [entry], this.rules.naturalLanguage, activity.signal, {batchChars:this.settings.sourceBatchChars});
             this.#assertActivity(activity);

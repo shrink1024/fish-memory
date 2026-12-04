@@ -3,6 +3,7 @@
 // cause instead of ST's bare "[object Event]".
 const MODULE_LIMIT = 200;
 const STATIC_IMPORT = /\b(?:import|export)\s*(?:[\w$*{}\s,]+\s*from\s*)?['"](\.{1,2}\/[^'"]+)['"]/g;
+const MODULE_WORKER = /\bnew\s+Worker\(\s*new\s+URL\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*,\s*import\.meta\.url\s*\)/g;
 const TIMED_OUT = Symbol('timed out');
 
 // One probe request, bounded by its own timer and the whole diagnosis' deadline.
@@ -35,7 +36,7 @@ export async function diagnoseLoad(entry, error, { fetchImpl = globalThis.fetch,
             const url = queue.shift(), result = await readFile(fetchImpl, url, requestTimeoutMs, deadline.signal);
             if (result.refused) return `文件 ${shown(url)} 无法读取：被浏览器或扩展拦截，或网络连不上。用了广告拦截插件的，请把酒馆网址加入白名单，或暂时停用后刷新。`;
             if (result.status) return `文件 ${shown(url)} 读取失败（HTTP ${result.status}），安装可能不完整。请在扩展管理里删除鱼忆，再用安装地址重新安装。`;
-            for (const match of result.text.matchAll(STATIC_IMPORT)) {
+            for (const match of [...result.text.matchAll(STATIC_IMPORT), ...result.text.matchAll(MODULE_WORKER)]) {
                 const next = new URL(match[1], url).href;
                 if (!seen.has(next) && seen.size < MODULE_LIMIT) { seen.add(next); queue.push(next); }
             }

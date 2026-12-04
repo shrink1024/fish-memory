@@ -1,3 +1,15 @@
+/** A player's explicit send tier overrides only the native enable switch. */
+export function passesSourceSwitch(entry) {
+    if (entry?.source && entry.tier === 'off') return false;
+    if (entry?.source && (entry.tier === 'constant' || entry.tier === 'onDemand')) return entry.status !== 'deferred';
+    return (entry?.source?.metadata ?? entry)?.disable !== true;
+}
+
+// Only machine-namespaced exported tables and their wrappers, never ordinary titles.
+const DATABASE_EXPORT = /^TavernDB-ACU-(?:CustomExport|ReadableDataTable|OutlineTable|ImportantPersonsIndex|PersonsHeader|MemoryStart|MemoryEnd|WrapperStart|WrapperEnd)(?:$|[-:])/u;
+export const isDatabaseExport = raw => typeof raw?.comment === 'string' && DATABASE_EXPORT.test(raw.comment.trim());
+export const excludeExport = (save,raw) => save?.preferences?.excludeDatabaseExports === true && isDatabaseExport(raw);
+
 // Compare the author's current source with this save's initialization baseline.
 // Canonical text is used rather than a lossy hash, including activation metadata.
 function canonical(value) {
@@ -57,12 +69,13 @@ export function sourceMatches(source, raw) {
 }
 function compareBook(save, raw, configEntryUids = []) {
     if (!save?.initialized) return { changed: false, added: [], removed: [], updated: [] };
-    const sources = entries => new Map(Object.values(entries ?? {}).filter(entry => entry?.source).map(entry => [String(entry.source.uid), entry.source]));
+    const rawByUid = new Map(raw.map(e=>[String(e.uid),e]));
+    const sources = entries => new Map(Object.values(entries ?? {}).filter(entry => entry?.source && !excludeExport(save,rawByUid.get(String(entry.source.uid)) ?? entry.source.metadata)).map(entry => [String(entry.source.uid), entry.source]));
     // An incremental sync updates the baseline and is replayed like any commit.
     // Rolling back across it restores the old live sources, so check both.
     const baseline = sources(save.base.entries), live = sources(save.data?.entries);
     const config = new Set(configEntryUids.map(String));
-    const current = new Map(raw.filter(entry => !config.has(String(entry.uid))).map(entry => [String(entry.uid), entry]));
+    const current = new Map(raw.filter(entry => !config.has(String(entry.uid)) && !excludeExport(save,entry)).map(entry => [String(entry.uid), entry]));
     const added = [], removed = [], updated = [], held = [];
     const differs = (old, entry) => !sourceMatches(old, entry);
     for (const [uid, entry] of current) {
@@ -110,15 +123,20 @@ export function sourceBookChanges(save, raw, configEntryUids = [], extraBooks = 
 /** Selection and injection follow the book's live switches for entries the
  * player has not tiered. Returns the same save when nothing differs. Never-
  * scanned entries stay out of selection; the adapter sends them natively. */
-export function nativeSwitchOverlay(save, raw, extraBooks = {}) {
+export function nativeSwitchOverlay(save, raw, extraBooks = {}, { applySwitches = true } = {}) {
     if (!save?.initialized || !Array.isArray(raw)) return save;
     const current = new Map(raw.map(entry => [`${save.bookName}\0${entry.uid}`, entry]));
     for (const [book, entries] of Object.entries(extraBooks)) for (const entry of entries ?? []) current.set(`${book}\0${entry.uid}`, entry);
     let view = null;
     for (const entry of Object.values(save.data.entries)) {
-        if (!entry.source || entry.tier) continue;
+        if (!entry.source) continue;
         const native = current.get(`${entry.source.book}\0${entry.source.uid}`);
-        if (!native) continue;
+        if (excludeExport(save,native ?? entry.source.metadata)) {
+            view ??= structuredClone(save);
+            delete view.data.entries[entry.id];
+            continue;
+        }
+        if (!applySwitches || !native || entry.tier) continue;
         const enabled = !native.disable && entry.status !== 'deferred', constant = Boolean(native.constant);
         if (enabled === entry.enabled && constant === Boolean(entry.constant)) continue;
         view ??= structuredClone(save);

@@ -3,7 +3,7 @@ import { compactPlans, decodeCompactResult } from './compact-plan.js';
 import { selectionCatalog, decodeSelectionIds } from './selection-codec.js';
 import { classificationPieces, joinClassifications } from './classification-pieces.js';
 import { invariant, plainText } from '../core/util.js';
-import { createEntry, entryText, splitSourceText, GLOBAL_SCOPE } from '../core/state.js';
+import { createEntry, entryText, sourceId, splitSourceText, GLOBAL_SCOPE } from '../core/state.js';
 import { initializeRequest, requestBatches, strategyRequest, maintainRequest, selectRequest, compactRequest } from './requests.js';
 import { sourceSegments } from './source-segments.js';
 import { restoreProtectedReferences } from '../core/views.js';
@@ -27,20 +27,44 @@ async function completeTask(client, request, accept) {
         ? client.completeValidated(request, validate) : validate(await client.complete(request));
 }
 
-export async function classifyEntries(client, entries, naturalLanguage = '', signal, { batchChars = 18000 } = {}) {
+export async function classifyEntries(client, entries, naturalLanguage = '', signal, { batchChars = 18000, deferRefused = false } = {}) {
+    const scan = async group => {
+        try { return await classifyBatch(client, group, naturalLanguage, signal); }
+        catch (error) {
+            if (signal?.aborted) throw signal.reason ?? error;
+            if (!deferRefused || !(error?.dwmBlocked || error?.dwmResponseKind === 'declined')) throw error;
+            return { entries: group.map(blockedEntry), strategy: '' };
+        }
+    };
     const work = classificationPieces(entries, batchChars);
-    if (work.length === entries.length && work.every((e,i)=>e===entries[i])) return classifyBatch(client,entries,naturalLanguage,signal);
-    const classified=[], strategies=[];
-    for(const group of requestBatches(work,batchChars,entryText,24)) {
-        const result=await classifyBatch(client,group,naturalLanguage,signal);classified.push(...result.entries);strategies.push(result.strategy);
+    if (work.length === entries.length && work.every((e,i)=>e === entries[i])) return scan(entries);
+    const classified = [], strategies = [];
+    for (const group of requestBatches(work, batchChars, entryText, 24)) {
+        const result = await scan(group);
+        classified.push(...result.entries); strategies.push(result.strategy);
     }
-    return {entries:joinClassifications(entries,classified),strategy:strategies.find(Boolean)??''};
+    return { entries:joinClassifications(entries, classified), strategy:strategies.find(Boolean) ?? '' };
 }
 async function classifyBatch(client, entries, naturalLanguage = '', signal) {
     return completeTask(client, { ...initializeRequest(entries, naturalLanguage), signal }, result => {
         invariant(Array.isArray(result.entries) && result.entries.length === entries.length, '初始化没有完整覆盖本批条目');
         invariant(result.entries.every(item => item && typeof item.id === 'string'), '初始化条目身份无效');
-        const outputs = new Map(result.entries.map(e => [e.id, e]));
+        // Some models echo a readable book name instead of its percent-encoded spelling.
+        // Accept only a unique alias derived from a real source in this exact batch.
+        const owners = new Map();
+        function claim(key, id) {
+            if (!owners.has(key)) owners.set(key, id);
+            else if (owners.get(key) !== id) owners.set(key, null);
+        }
+        for (const entry of entries) {
+            claim(entry.id, entry.id);
+            const origin = entry.source;
+            if (origin && entry.id === sourceId(origin.book, origin.uid)) {
+                claim(`source:${origin.book}:${origin.uid}`, entry.id);
+            }
+        }
+        const exact = new Set(entries.map(entry => entry.id));
+        const outputs = new Map(result.entries.map(item => [exact.has(item.id) ? item.id : owners.get(item.id), item]));
         invariant(outputs.size === entries.length, '初始化返回了重复条目');
         return {
             strategy: plainText(result.strategy ?? '', '记忆策略', 10000),
@@ -56,36 +80,15 @@ async function classifyBatch(client, entries, naturalLanguage = '', signal) {
         };
     });
 }
-/** How many times one book scan may halve a refused batch. Each halving sends
- * two sub-requests, so a scan adds at most 32 requests beyond its original
- * batches, and a provider that refuses everything costs a bounded number of calls. */
-export const SCAN_REFUSAL_BUDGET = 16;
-export const scanBudget = (batchChars = 18000) => ({ refusals: SCAN_REFUSAL_BUDGET, batchChars });
 /** Left for the host to send as the original book does (see prescan). */
 export function blockedEntry(source) {
     return createEntry({ ...source, kind: 'fact', intro: '', retrieveWhen: '', important: false, needsReview: false, enabled: false,
         segments: source.segments.map(segment => ({ ...segment, writable: false })), status: DEFERRED, scanBlocked: true });
 }
-/** Book entries are independent, so a batch the provider's content review
- * refused is halved and resent; entries refused on their own stay unscanned
- * instead of failing the whole scan. Any other error still fails it. */
-export async function classifyOrDefer(client, entries, naturalLanguage = '', signal, budget = scanBudget()) {
-    try {
-        const result = await classifyEntries(client, entries, naturalLanguage, signal, {batchChars:budget.batchChars});
-        return { ...result, blocked: [] };
-    } catch (error) {
-        if (!error?.dwmBlocked) throw error;
-        if (entries.length === 1 || budget.refusals <= 0) return { entries: entries.map(blockedEntry), strategy: '', blocked: entries.map(entry => entry.id) };
-        budget.refusals--;
-        // The checkpoint keeps one strategy per original batch; halves of one
-        // batch read the same book, so the first one stands for both.
-        const middle = Math.ceil(entries.length / 2), out = { entries: [], strategy: '', blocked: [] };
-        for (const part of [entries.slice(0, middle), entries.slice(middle)]) {
-            const result = await classifyOrDefer(client, part, naturalLanguage, signal, budget);
-            out.entries.push(...result.entries); out.blocked.push(...result.blocked); out.strategy ||= result.strategy;
-        }
-        return out;
-    }
+/** A provider refusal applies to the entire wire batch. Only a player action retries it. */
+export async function classifyOrDefer(client, entries, naturalLanguage = '', signal, options = {}) {
+    const result = await classifyEntries(client, entries, naturalLanguage, signal, { ...options, deferRefused: true });
+    return { ...result, blocked: result.entries.filter(entry => entry.scanBlocked).map(entry => entry.id) };
 }
 export async function alignStrategy(client, strategies, entries, naturalLanguage, signal) {
     const distinct = [...new Set(strategies.filter(Boolean))];

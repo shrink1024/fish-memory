@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSillyTavernHost } from '../src/adapters/sillytavern.js';
 
-async function fixture({ corrupt, beforeRead, gate, abiVersion = 1 } = {}) {
+async function fixture({ corrupt, beforeRead, gate, missingReader, ack = { ok: true }, abiVersion = 1 } = {}) {
     const original = { swipes: ['older', 'selected'], swipe_info: [{ extra: { otherPlugin: 'keep', dwmCandidateKey: 'old-key' }, dwmCandidateKey: 'old-key' }, { extra: {} }] };
     const live = { chatId: 'test', characterId: 0, characters: [{ avatar: 'fixture.png', name: 'Fixture', data: { extensions: { world: 'main' } } }],
         chatMetadata: {}, getRequestHeaders: () => ({}), chat: [{ mes: 'selected', is_user: false, swipe_id: 1,
             swipes: [null, 'selected'], swipe_info: [null, { extra: {} }], extra: {}, tt_swipe_cold: { sourceId: 7, record: 1 } }] };
     let disk = [{ chat_metadata: {} }], writes = 0, inQueue = false;
     const deps = { context: () => live, tauriHost: { abiVersion },
-        tauriTransport: { readColdSwipeRecord: async reference => {
+        tauriTransport: missingReader ? {} : { readColdSwipeRecord: async reference => {
             assert.deepEqual(reference, { sourceId: 7, record: 1 }); await beforeRead?.(live); return structuredClone(original);
         } },
         script: { setExtensionPrompt() {}, enqueueChatSave: async task => { await gate; inQueue = true; try { return await task(); } finally { inQueue = false; } } },
@@ -23,7 +23,7 @@ async function fixture({ corrupt, beforeRead, gate, abiVersion = 1 } = {}) {
                     delete message.tt_swipe_cold;
                 }
                 corrupt?.(disk);
-                return { ok: true, json: async () => ({ ok: true }) };
+                return { ok: true, json: async () => ack };
             }
             return { ok: true, json: async () => structuredClone(disk) };
         } };
@@ -145,3 +145,45 @@ for (const abiVersion of [1, 2]) test(`TT ABI ${abiVersion} preserves cold swipe
     await assert.rejects(bad.host.storage.write(bad.host.snapshot().chatId, { revision: 1 }, 0));
 });
 test('unknown TT ABI is still rejected', async () => { await assert.rejects(fixture({ abiVersion: 3 }), /保存队列/); });
+
+test('missing TT acknowledgement requires a matching complete readback; explicit failure wins', async () => {
+    const good = await fixture({ ack: {} });
+    await good.host.storage.write(good.host.snapshot().chatId, { revision: 1 }, 0);
+    assert.equal(good.live.chatMetadata.dwm.revision, 1);
+    for (const options of [{ ack: { ok: false } }, { ack: {}, corrupt: disk => { disk[1].mes = 'different'; } }]) {
+        const f = await fixture(options);
+        await assert.rejects(f.host.storage.write(f.host.snapshot().chatId, { revision: 1 }, 0),
+            error => error.dwmStorageReason === 'unconfirmed-write');
+        assert.equal(f.live.chatMetadata.dwm, undefined);
+    }
+});
+
+test('TT without a cold reader can save warm chats; a cold reference blocks the write', async () => {
+    const f = await fixture({missingReader:true});
+    const id=f.host.snapshot().chatId;
+    await assert.rejects(f.host.storage.write(id,{revision:1},0),e=>e.dwmStorageReason==='tt-cold-reader-unavailable');
+    assert.equal(f.writes,0);assert.equal(f.live.chatMetadata.dwm,undefined);
+    f.live.chat=[{mes:'ordinary',is_user:true,extra:{}}];
+    await f.host.storage.write(id,{revision:1},0);
+    assert.equal(f.writes,1);assert.equal(f.disk[1].mes,'ordinary');assert.equal(f.live.chatMetadata.dwm.revision,1);
+});
+
+test('TT ABI 1 without a cold-reader module can initialize, record a floor, and reload; later cold data blocks advancement',async()=>{
+    const {MemoryStore}=await import('../src/core/store.js');
+    const f=await fixture({missingReader:true}), store=new MemoryStore(f.host.storage);
+    f.live.chat=[{mes:'normal floor',is_user:false,extra:{}}];
+    const {chatId,bookName,messages}=f.host.snapshot();
+    await store.load(chatId,bookName);
+    await store.initialize([],'');
+    const key=messages[0].key;
+    await store.commit({operations:[{type:'appendSummary',text:'已记住的合成剧情'}]},
+        {expectedRevision:store.state.revision,sourceKeys:[key],allowedEvidence:[key]});
+    const loaded=new MemoryStore(f.host.storage);await loaded.load(chatId,bookName);
+    assert.equal(loaded.state.data.summary.includes('合成剧情'),true);
+    assert.deepEqual(loaded.state.processed,[key]);
+    const count=f.writes,revision=loaded.state.revision;
+    f.live.chat[0].tt_swipe_cold={sourceId:0,record:1};
+    await assert.rejects(loaded.updatePreferences({enabled:false}),error=>error.dwmStorageReason==='tt-cold-reader-unavailable');
+    assert.equal(f.writes,count);assert.equal(loaded.state.revision,revision);
+    assert.equal(f.disk[0].chat_metadata.dwm.revision,revision);
+});

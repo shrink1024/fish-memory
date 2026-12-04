@@ -29,22 +29,11 @@ test('a reply without a JSON object carries its classification to the caller', (
     assert.throws(() => parseObject('{"a":1'), error => error.dwmResponseKind === 'incomplete');
 });
 
-test('a declined first reply is reframed on the second attempt and placed after the material', async () => {
-    const calls = [];
-    const client = new AgentClient(async request => {
-        calls.push(request);
-        return calls.length === 1 ? "I'm sorry, but I can't help with that." : '{"operations":[]}';
-    }, { timeoutMs: 5000 });
-    const result = await client.complete({ purpose: 'maintain', system: '任务说明', input: '{"messages":[]}' });
-    assert.deepEqual(result, { operations: [] });
-    assert.equal(calls.length, 2);
-    // The restatement is attached to the task text and the material follows it.
-    assert.match(calls[1].system, /已经写定的资料/);
-    assert.match(calls[1].system, /不需要你对内容作出任何判断或评价/);
-    assert.equal(calls[1].recovery, true);
-    assert.equal(calls[0].recovery, undefined);
-    const wire = requestMessages({ system: calls[1].system, input: calls[1].input, recovery: true });
-    assert.deepEqual(wire.map(message => message.role), ['user', 'system']);
+test('an explicit refusal is reported after one call', async () => {
+    let calls=0;
+    const client = new AgentClient(async () => { calls++;return "I'm sorry, but I can't help with that."; });
+    await assert.rejects(client.complete({purpose:'maintain',system:'任务',input:{}}), e=>e.dwmResponseKind==='declined');
+    assert.equal(calls,1);
 });
 
 test('a stray format is retried with the output contract restated, not the material reframed', async () => {
@@ -68,13 +57,12 @@ test('story material is projected as archival records rather than live turns', (
     assert.deepEqual(wire.map(message => message.role), ['system', 'user']);
 });
 
-test('the separate connection also places a declined-reply restatement after the material', async () => {
-    const bodies = [];
-    const fetchImpl = async (_url, options) => { bodies.push(JSON.parse(options.body));
-        return new Response(JSON.stringify({ choices: [{ message: { content: bodies.length === 1 ? "I'm sorry, I can't help with that." : '{"operations":[]}' }, finish_reason: 'stop' }] }), { status: 200 }); };
-    const { compatibleConnection } = await import('../src/agents/client.js');
-    const client = new AgentClient(compatibleConnection({ endpoint: 'https://aux.example/v1', model: 'm', fetchImpl }), { timeoutMs: 5000 });
-    await client.complete({ purpose: 'maintain', system: '任务说明', input: '{"messages":[]}' });
-    assert.deepEqual(bodies[0].messages.map(m => m.role), ['system', 'user']);
-    assert.deepEqual(bodies[1].messages.map(m => m.role), ['user', 'system']);
+test('a direct API text refusal is not retried',async()=>{
+    let calls=0;
+    const {compatibleConnection}=await import('../src/agents/client.js');
+    const client=new AgentClient(compatibleConnection({endpoint:'https://aux.example',model:'test',fetchImpl:async()=>{
+        calls++;return new Response(JSON.stringify({choices:[{message:{content:'抱歉，我无法处理。'},finish_reason:'stop'}]}));
+    }}));
+    await assert.rejects(client.complete({purpose:'maintain',system:'任务',input:{}}),e=>e.dwmResponseKind==='declined');
+    assert.equal(calls,1);
 });

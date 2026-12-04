@@ -101,7 +101,7 @@ export function mountActivityFooter(doc, controller) {
         const anchor = doc.querySelector('#form_sheld') ?? doc.querySelector('#send_form');
         if (anchor?.parentNode && indicator.element.parentNode !== anchor.parentNode) anchor.parentNode.insertBefore(indicator.element, anchor);
     };
-    const render = () => { if (!destroyed) { const view = controller.view(); indicator.render(view); indicator.element.classList.toggle('dwm-activity-claimed', Boolean(view.activityClaimed)); place(); } };
+    const render = (view = controller.view()) => { if (!destroyed) { indicator.render(view); indicator.element.classList.toggle('dwm-activity-claimed', Boolean(view.activityClaimed)); place(); } };
     const unsubscribe = controller.subscribe(render);
     render();
     const host = doc.querySelector('#sheld');

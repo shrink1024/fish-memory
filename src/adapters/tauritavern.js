@@ -1,4 +1,4 @@
-/** ABI 1 (2.3) and ABI 2 (2.4) retain enqueueChatSave and cold-swipe record contracts.
+/** Supported TT ABIs must enqueue saves. Only chats with cold references need the optional reader.
  * TT-specific persistence contract. Standard ST never imports host TT modules. */
 export async function tauriPersistence(deps, script) {
     const host = deps.tauriHost ?? globalThis.__TAURITAVERN__;
@@ -6,8 +6,7 @@ export async function tauriPersistence(deps, script) {
     if (![1, 2].includes(host.abiVersion) || typeof script.enqueueChatSave !== 'function') {
         throw new Error('当前 TT 缺少鱼忆所需的保存队列接口，请使用受支持的 TT 版本');
     }
-    const transport = deps.tauriTransport ?? await import('/scripts/chat-payload-transport.js');
-    if (typeof transport.readColdSwipeRecord !== 'function') throw new Error('当前 TT 缺少冷候选读取接口');
+    let transport = deps.tauriTransport;
     return {
         enqueue: task => script.enqueueChatSave(task),
         async expectedMessages(messages) {
@@ -19,6 +18,13 @@ export async function tauriPersistence(deps, script) {
                 if (!reference) continue;
                 if (!Number.isInteger(reference.sourceId) || reference.sourceId < 0
                     || !Number.isInteger(reference.record) || reference.record < 1) throw new Error('TT 冷候选来源无效');
+                // Only cold references require this optional TT module. Fail before POST /save.
+                transport ??= await import('/scripts/chat-payload-transport.js').catch(() => null);
+                if (typeof transport?.readColdSwipeRecord !== 'function') {
+                    throw Object.assign(new Error('当前 TT 缺少冷候选读取接口，不能确认保存；请重新载入候选后重试'), {
+                        dwmStorageReason: 'tt-cold-reader-unavailable',
+                    });
+                }
                 const source = await transport.readColdSwipeRecord({ sourceId: reference.sourceId, record: reference.record });
                 for (const field of ['swipes', 'swipe_info']) {
                     if (!Array.isArray(source?.[field]) || !Array.isArray(message[field]) || message[field].length < source[field].length) {
