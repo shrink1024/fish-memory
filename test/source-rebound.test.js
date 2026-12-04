@@ -104,3 +104,11 @@ test('ordinary same-book edits still sync incrementally', async () => {
     assert.equal(f.c.store.state.data.entries['source:old:1'].source.original, '同名书作者更新');
     assert.equal(f.c.view().sourceChanges.changed, false); assert.equal(f.c.view().lazy.attention, null);
 });
+
+test('send preview offers migration and rescan even when the renamed book has identical rows', async()=>{
+    const f=await fixture();
+    f.books.new=structuredClone(f.books.old);f.live.bookName='new';await f.c.chatChanged();
+    const preview=await f.c.previewPrompts();
+    assert.match(preview.stages.find(s=>s.id==='narration').explanation,/对照新旧世界书.*重新扫描整个存档/);
+    assert.deepEqual(f.calls,[]);
+});

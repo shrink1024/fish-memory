@@ -31,9 +31,16 @@ async function fixture(t, { candidates = [LOST, KEPT, THIRD], live: restored } =
         characters: [{ avatar: 'ordinary.png', data: { extensions: { world: 'ordinary' } } }], chatMetadata: {},
         chat: [{ is_user: true, is_system: false, mes: 'Where is the key?', extra: { dwmKey: 'user' } }, tail] };
     const calls = [], slots = new Map();
+    const savedRows = () => structuredClone([{chat_metadata:live.chatMetadata}, ...live.chat]);
+    let disk = savedRows(); // ST creates the branch file before opening its inherited header.
+
     const host = await createSillyTavernHost({ context: () => live, eventSource: source, eventTypes: types,
         extensions: { findExtension: () => ({ enabled: true }) }, worldInfo: { loadWorldInfo: async () => ({ entries: {} }) },
-        save: async () => {}, script: { setExtensionPrompt: (key, value) => slots.set(key, value) } });
+        fetch:async (url,init)=>{
+            if(url==='/api/settings/get')return Response.json({world_names:['ordinary']});
+            assert.equal(url,'/api/chats/get');assert.equal(JSON.parse(init.body).file_name,live.chatId);return Response.json(disk);
+        },
+        save: async () => {disk=savedRows();}, script: { getRequestHeaders:()=>({}), setExtensionPrompt: (key, value) => slots.set(key, value) } });
     const controller = new Controller(host, { settings: { enabled: true, maintenanceKeepRecent: 0, maintenanceEvery: 1, windowEnabled: false }, model: { complete: async request => {
         calls.push(structuredClone({ purpose: request.purpose, input: request.input }));
         if (request.purpose === 'select') return { ids: [] };

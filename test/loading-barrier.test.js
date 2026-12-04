@@ -90,3 +90,39 @@ test('cancel immediately after a ready API call still invalidates that queued sc
     await assert.rejects(scope, /取消|作废/); await assert.rejects(barrier, /取消|作废/);
     await tick(); assert.deepEqual(f.writes, []); assert.equal(f.controller.store.state.data.scopeContext, null);
 });
+
+test('D43 same-chat hydration supersedes an earlier empty header without writing the empty view', async()=>{
+    const f=fixture(),entered=gate(),finish=gate();
+    const host=f.controller.host;let header='empty',first=true;
+    host.storage.loadStamp=()=>header;
+    host.loadWorldbook=async()=>{if(first){first=false;entered.resolve();await finish.promise;}return [];};
+    const boot=f.controller.start();await entered.promise;
+    const populated=createSave('old','book');populated.initialized=true;populated.revision=7;populated.data.summary='restored archive';
+    f.saved.set('old',populated);header='hydrated';
+    const signal=f.controller.chatChanged();finish.resolve();await Promise.all([boot,signal,f.controller.whenCommitted()]);
+    assert.deepEqual(f.reads,['old','old']);assert.equal(f.controller.store.state.revision,7);
+    assert.equal(f.controller.view().save.data.summary,'restored archive');assert.deepEqual(f.writes,[]);
+});
+
+test('D43 native file switch clears public and operation state before the new header arrives',async()=>{
+    const f=fixture(),populated=createSave('old','book');populated.initialized=true;populated.data.summary='old private story';
+    f.saved.set('old',populated);await f.controller.start();f.controller.diagnostics.lastPlan={summary:'old private story'};
+    const ready=gate();f.controller.host.waitForChatRead=id=>id==='new'?ready.promise:undefined;
+    f.state.chatId='new';f.controller.chatSelectionChanging('new');
+    assert.equal(f.controller.uiStatus().initialized,false);assert.equal(f.controller.store,null);
+    assert.doesNotMatch(JSON.stringify(f.controller.view()),/old private story/);
+    const barrier=f.controller.whenCommitted();await tick();assert.ok(!f.reads.includes('new'));
+    ready.resolve();await barrier;
+    assert.equal(f.controller.store.state.chatId,'new');assert.equal(f.controller.store.state.initialized,false);
+    assert.deepEqual(f.writes,[]);
+});
+
+test('D43 boot follows a superseding native selection; a failed native read never becomes an empty archive',async()=>{
+    const f=fixture(), pending=gate();f.gates.set('old',pending);
+    const boot=f.controller.start();await tick();
+    f.state.chatId='latest';f.controller.chatSelectionChanging('latest');await f.controller.chatChanged();await boot;
+    assert.equal(f.controller.store.state.chatId,'latest');pending.resolve();
+    f.state.chatId='broken';f.controller.chatSelectionChanging('broken');f.controller.host.waitForChatRead=async()=>false;
+    await f.controller.chatChanged();assert.equal(f.controller.store,null);assert.equal(f.reads.includes('broken'),false);
+    assert.deepEqual(f.writes,[]);
+});

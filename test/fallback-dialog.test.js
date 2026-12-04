@@ -30,6 +30,8 @@ test('copy explains the reason and never offers a retry that must fail again', (
     assert.equal(source.reason, 'source'); assert.ok(!source.actions.includes('retry')); assert.ok(source.actions.includes('sync'));
     const rebound = fallbackCopy(Object.assign(new Error('x'), { kind: 'source-rebound', dwmSourceRebound: true }));
     assert.equal(rebound.reason, 'rebound'); assert.ok(!rebound.actions.includes('retry'));
+    // Both ways out of a rebound (D10 comparison, or backup and full rescan), as in the backend's own hint.
+    assert.match(rebound.body, /“资料”页对照新旧世界书并迁移，或先导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档。/);
     assert.equal(fallbackCopy(Object.assign(new Error('quota'), { kind: 'quota', httpStatus: 402 })).reason, 'quota');
     const connection = fallbackCopy(Object.assign(new Error('辅助接口网关等待超时'), { httpStatus: 504, kind: 'timeout' }));
     assert.equal(connection.primary, 'retry'); assert.match(connection.body, /HTTP 504/);

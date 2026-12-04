@@ -7,6 +7,12 @@ import { invariant, plainText } from './util.js';
 
 export const isFishWorldbook = marker => marker?.format === 'fish-memory-worldbook' && marker.version === 1;
 
+export function uniqueWorldbookTitles(rows, titleOf) {
+    const result=new Map();
+    for(const row of rows){const title=titleOf(row);result.set(title,result.has(title)?null:row);}
+    return result;
+}
+
 function portableSegments(row, info) {
     if (!info?.segments) return splitSourceText(row.content); // Older exports did not record edit permissions.
     let offset = 0;
@@ -34,17 +40,18 @@ export async function prepareExportReuse({ document, primary, primaryMarker, bou
     const rows = Object.values(book.entries);
     const rules = discoverRules(primary), config = new Set(rules.configEntryUids.map(String)), compiled = compileRules(rules.script);
     const excluded = row => save.preferences?.excludeDatabaseExports && isDatabaseExport(row);
-    const uidMap = new Map(), titleMap = new Map(), rowTitles = new Map(), entries = {};
+    const uidMap = new Map(), entries = {};
     for (const row of primary) {
         if (config.has(String(row.uid)) || excluded(row)) continue;
         invariant(!uidMap.has(String(row.uid)), 'export-reuse:duplicate-source');
         uidMap.set(String(row.uid), row);
-        titleMap.set(row.comment, titleMap.has(row.comment) ? null : row);
+
     }
     for (const row of rows) {
         invariant(row && (typeof row.uid === 'string' || Number.isSafeInteger(row.uid)) && typeof row.content === 'string', 'export-reuse:invalid-row');
-        rowTitles.set(row.comment, (rowTitles.get(row.comment) ?? 0) + 1);
+
     }
+    const titleMap=uniqueWorldbookTitles([...uidMap.values()],r=>r.comment), uniqueRows=uniqueWorldbookTitles(rows,r=>r.comment);
     if (!boundExport && isFishWorldbook(primaryMarker) && rows.length === primary.length) {
         const byId = new Map(primary.map(row => [String(row.uid), row]));
         boundExport = rows.every(row => {
@@ -67,7 +74,7 @@ export async function prepareExportReuse({ document, primary, primaryMarker, bou
         let native;
         if (boundExport) native = uidMap.get(id);
         else if (info) native = info.source?.book === save.bookName ? uidMap.get(String(info.source.uid)) : undefined;
-        else if (!marker.rows && rowTitles.get(row.comment) === 1) native = titleMap.get(row.comment);
+        else if (!marker.rows && uniqueRows.get(row.comment) === row) native = titleMap.get(row.comment);
         let sourceEntry;
         if (native) {
             invariant(!used.has(String(native.uid)), 'export-reuse:duplicate-origin');

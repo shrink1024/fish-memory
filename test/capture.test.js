@@ -177,3 +177,18 @@ test('wrapped Fish input is attributed only while one matching request is active
     }
     f.capture.dispose();
 });
+
+test('native same-origin chat reads only signal the filename and avatar; no bodies are captured or changed',async()=>{
+    const seen=[],requests=[];
+    const f=setup(async(...args)=>{requests.push(args);return new Response('[]');},{onChatRead:(...v)=>seen.push(v)});
+    const options={method:'POST',body:JSON.stringify({file_name:'fresh',avatar_url:'a.png',other:'private'})};
+    for(const path of ['/api/chats/get','https://other.example/api/chats/get','/api/chats/save'])await f.target.fetch(path,options);
+    assert.deepEqual(seen,[['fresh','a.png']]);assert.ok(requests.every(r=>r[1]===options));assert.equal(f.store.snapshot().records.length,0);f.capture.dispose();
+});
+
+test('a failed file read releases the binding observer while preserving the original HTTP result',async()=>{
+    let failures=0;
+    const f=setup(async()=>new Response(null,{status:503}),{onChatRead:()=>()=>{failures++;}});
+    const result=await f.target.fetch('/api/chats/get',{method:'POST',body:JSON.stringify({file_name:'c',avatar_url:'c.png'})});
+    assert.equal(result.status,503);assert.equal(failures,1);assert.equal(f.store.snapshot().records.length,0);f.capture.dispose();
+});

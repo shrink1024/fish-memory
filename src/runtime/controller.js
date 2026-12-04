@@ -1,3 +1,6 @@
+import {hostProfileDisplay} from '../adapters/host-connections.js';
+import {compareMigration, migratedArchive} from '../core/book-migration.js';
+import { dialogBook, dialogBatches, dialogRequest, dialogChange } from '../core/memory-dialog.js';
 import { resolveHeaders, headerIdentity } from '../agents/connection-headers.js';
 import { entryChangeIssue, selectedEntries, entryUndoState, activeRemovals, entryChangePlan, completeEntryProposal, entryChangeWire, canDeleteEntry, canChangeEntry } from '../core/entry-changes.js';
 import { registerDiagnosticSecrets, redactDiagnosticSecrets } from '../diagnostics/secrets.js';
@@ -33,6 +36,8 @@ import { selectionMessages, requestBatches, INITIALIZATION_BATCH_ITEMS, isReadab
 import { assemblePromptPlan, previewNarration } from './prompt-plan.js';
 
 export const batches = requestBatches;
+
+const REBOUND_HINT = '主世界书已更换。可在“资料”中对照新旧世界书并迁移，或先导出聊天备份，再在“设置 → 高级”中重新扫描整个存档。完成前保留旧资料。';
 
 async function initializationFingerprint(value) {
     return sha256Fingerprint(JSON.stringify(value));
@@ -89,6 +94,9 @@ export class Controller {
     #presetDraft = null;
     #applicationDraft = null;
     #entryProposal = null;
+    #dialog = {messages:[], pending:false};
+    #dialogProposals = new Map();
+    #migration = null;
     #loading = null;
     #loadedTarget = null;
     #worldbookCheck = null;
@@ -101,6 +109,11 @@ export class Controller {
     #connectionConfig = null;
     #connectionProfiles = [];
     #modelList = null;
+    #hostProfiles = {available:false,reason:'not-loaded',profiles:[]};
+    #hostProfileRef = null;
+    #hostProfileStatus = null;
+    #confirmedHostDisplay = null;
+    #hostRefresh = 0;
     #persistedConnection = null;
     #pendingProfiles = null;
     #saveFailures = new Map();
@@ -141,8 +154,17 @@ export class Controller {
         if (!model) {
             try {
                 const saved = connectionStore?.load?.();
+                if(saved?.mode==='host-profile' && typeof saved.profileId==='string'){
+                    this.#applyConnection('host-profile',{profileId:saved.profileId});this.#persistedConnection={mode:'host-profile',profileId:saved.profileId};
+                }
                 if (saved?.mode === 'compatible' && saved.endpoint && saved.model) { this.#applyConnection('compatible', saved); this.#persistedConnection = clone(saved); }
             } catch { /* Keep the ST connection when the stored value is unusable. */ }
+            if(this.#hostProfileRef){
+                try{
+                    const receipt=connectionStore?.loadHostDisplay?.();
+                    if(receipt?.profileId===this.#hostProfileRef)this.#confirmedHostDisplay=hostProfileDisplay(receipt.display);
+                }catch{ /* An unavailable display receipt does not affect the saved route. */ }
+            }
             try { this.#connectionProfiles = cleanProfiles(connectionStore?.loadProfiles?.()); }
             catch { this.#connectionProfiles = []; }
         }
@@ -163,7 +185,26 @@ export class Controller {
             capacity: () => this.#lazyCapacity(), diagnostic: error => { this.diagnostics.lazyError = error.kind ?? error.name ?? 'unknown'; },
         }, lazyClock);
     }
-    #applyConnection(mode, { endpoint, model, apiKey = '', maxOutputTokens, headers = [] } = {}) {
+    #applyConnection(mode, { endpoint, model, apiKey = '', maxOutputTokens, headers = [], profileId } = {}) {
+        if(mode==='host-profile'){
+            const ref=profileId;
+            invariant(typeof ref==='string' && ref.length,'host-profile:invalid-id');
+            this.#hostProfileRef=ref;this.#hostProfileStatus=null;this.#connectionConfig={profileId:ref};
+            this.connectionMode=mode;this.#connectionToken=uid('connection');this.#modelList=null;
+            this.client=this.#client(async request=>{
+                if(!this.host.hostConnections)throw Object.assign(new Error('host-profile:unsupported-host'),{kind:'host-profile',reason:'unsupported-host'});
+                try{return await this.host.hostConnections.generate(ref,request);}
+                catch(error){
+                    if(error.kind==='host-profile' && this.#hostProfileRef===ref){
+                        if(['changed','deleted'].includes(error.reason))await this.refreshHostConnections();
+                        else{this.#hostProfileStatus={available:false,reason:error.reason};this.#notify();}
+                    }
+                    throw error;
+                }
+            });
+            return {profileId:ref};
+        }
+        this.#hostProfileRef=null;this.#hostProfileStatus=null;
         const config = { headers: resolveHeaders(headers), endpoint: String(endpoint ?? '').trim().replace(/\/$/, ''), model: String(model ?? '').trim(), apiKey: String(apiKey ?? ''), maxOutputTokens: maxOutputTokens === '' || maxOutputTokens == null ? undefined : Number(maxOutputTokens) };
         registerDiagnosticSecrets(config.headers.map(item => item.value));
         const client = this.#client(['raw', 'tavern'].includes(mode) ? request => this.host.rawGenerate(request) : compatibleConnection(config));
@@ -193,17 +234,22 @@ export class Controller {
                 progressAt = Date.now(); this.#notify();
             };
             if (this.settings.auxiliaryStream) onProgress({phase:'send',chars:0,reasoningChars:0,receivedBytes:0,receiveState:'waiting'});
+            const migration = [...this.#activities.values()].some(a=>a.kind==='migration' && a.signal===request.signal);
+            const traceTask = migration && request.purpose==='initialize' ? 'migrationClassify'
+                : migration && request.purpose==='sourceMerge' ? 'migrationMerge' : request.purpose;
+            const traceLabel = traceTask==='migrationClassify' ? '换书迁移 · 分类条目' : traceTask==='migrationMerge' ? '换书迁移 · 合并剧情' : undefined;
+            const registerTrace = details => this.host.traceCapture?.register({...details,purpose:traceTask,label:traceLabel});
             const serializedInput = serializeAgentInput(request.input);
             const automatic=this.#lazy?.task?clone(this.diagnostics.lazy):null;
-            let trace = this.host.traceCapture?.register({ ...request, input: serializedInput, automatic });
-            const startFallback = input => this.traces.start({ source: '鱼忆', label: ({ initialize: '扫描世界书', strategy: '统合记忆策略', select: '前置选材', maintain: '后置维护', compact: '整理事件', preferences: '扫描预设应用', sourceMerge: '合并原书更新' })[request.purpose] ?? request.purpose,
+            let trace = registerTrace({ ...request, input: serializedInput, automatic });
+            const startFallback = input => this.traces.start({ source: '鱼忆', task: traceTask, label: traceLabel ?? ({ initialize: '扫描世界书', strategy: '统合记忆策略', select: '前置选材', maintain: '后置维护', compact: '整理事件', preferences: '扫描预设应用', sourceMerge: '合并原书更新' })[request.purpose] ?? request.purpose,
                 transport: this.connectionMode === 'test' ? 'test' : 'agent-boundary',
                 context: { chatId: this.host.snapshot().chatId }, ...(automatic?{automatic}:{}),
                 request: { messages: requestMessages({ ...request, input }) },
                 captureNote: '辅助接口记录，未捕获网络包；模拟模式的输出为合成数据。' });
             let fallbackId = trace ? null : startFallback(serializedInput);
             const wrapChars = [...(request.head ?? []), ...(request.tail ?? [])].reduce((n, m) => n + m.content.length, 0);
-            const metric = { ...(this.#lazy?.task ? {automatic:clone(this.diagnostics.lazy)} : {}), regexSkipped: (this.#initializing && request.purpose === 'maintain' ? this.#initializationSnapshot() : this.host.snapshot()).messages.filter(m => m.regexSkipped).length, connectionToken: this.#connectionToken, task: request.purpose, at: new Date(start).toISOString(),
+            const metric = { ...(this.#lazy?.task ? {automatic:clone(this.diagnostics.lazy)} : {}), regexSkipped: (this.#initializing && request.purpose === 'maintain' ? this.#initializationSnapshot() : this.host.snapshot()).messages.filter(m => m.regexSkipped).length, connectionToken: this.#connectionToken, task: traceTask, at: new Date(start).toISOString(),
                 inputChars: request.system.length + serializedInput.length + wrapChars, outputChars: 0, ok: false };
             try {
                 throwIfAborted(request.signal);
@@ -217,12 +263,17 @@ export class Controller {
                     return untilAborted(accept(result), request.signal);
                 };
                 const onAttempt = attempt => {
+                    if(request.purpose==='memoryDialog' && attempt.attempt && epoch===this.#epoch && this.#dialog.pending && this.#dialog.requestProgress){
+                        const progress=this.#dialog.requestProgress;
+                        progress.totalRequests++;progress.startedRequests++;progress.completedRequests++;progress.failedRequests++;
+                        this.#notify();
+                    }
                     metric.attempts = attempt.attempt + 1;
                     if (!attempt.attempt) return;
                     const error = new Error('模型输出格式未通过校验，正在进行一次纠正重试');
                     trace?.end(error);
                     if (fallbackId) this.traces.finish(fallbackId, { status: 'error', processingError: error.message });
-                    trace = this.host.traceCapture?.register(attempt);
+                    trace = registerTrace({...attempt, automatic});
                     fallbackId = trace ? null : startFallback(attempt.input);
                     metric.inputChars += attempt.system.length + attempt.input.length + wrapChars;
                 };
@@ -580,12 +631,14 @@ export class Controller {
                 || this.#lazy.task || this.#nativeBypass || at.generating) return 'busy';
             if (store.state.data.scopeContext?.deferPost) return 'scope-pending';
             if (!at.templateEnabled) return 'template-unavailable';
+            if (this.#hostProfileRef && this.#hostProfileStatus?.available===false) return 'host-profile';
             if (['raw','tavern'].includes(this.connectionMode) && this.host.auxiliaryReadiness?.()?.ready === false) return 'connection-unavailable';
             if (!at.messages.length || !store.state.initialized && !at.messages.some(m=>m.role!=='system' && (m.regexSkipped || String(m.content??'').trim()))) return 'empty-history';
             return null;
         };
         if (this.#retryFeedback?.state === 'checking') return {executed:false,reason:'busy'};
         const publish = result => {
+            if(result.reason==='host-profile')result={...result,profileReason:this.#hostProfileStatus?.reason};
             if (epoch === this.#epoch && this.store === store) {
                 this.#retryFeedback = {state:result.executed ? result.outcome : 'blocked', ...result};
                 this.#notify();
@@ -644,21 +697,23 @@ export class Controller {
         const connection=['raw','tavern'].includes(this.connectionMode)?this.host.auxiliaryReadiness?.():null;
         const waitingReason=!this.store?'等待聊天载入':!snapshot.templateEnabled?templateHint(snapshot.templateStatus):connection?.ready===false?connection.reason??'等待辅助连接就绪':null;
         const ignored=new Set(state.ignored??[]);
+        const comparison=this.#hostProfileRef && this.#hostProfileStatus?.available===false ? this.#hostComparison() : null;
+        const connectionIssue=comparison ? {reason:'host-profile',profileReason:comparison.reason,comparison} : null;
         const retryFeedback = this.#retryFeedback?.state === 'checking' && task
             ? {state:'running',task} : this.#retryFeedback;
-        return {enabled:Boolean(this.settings.lazyMode),retry:clone(retryFeedback),status:{
-            state:rebound&&!active?'needs-attention':task&&state.failures?.[task]?'retrying':({init:'building',initialize:'building',maintain:'maintaining',sync:'syncing',compact:'compacting'}[task??active?.kind]??(stoppedTask?'stopped':retry||Object.values(state.failures??{}).some(f=>['connection','output'].includes(f.reason)&&f.attempts===4)?'waiting-retry':!this.store?.state.initialized?'building':'ready')),
+        return {enabled:Boolean(this.settings.lazyMode),connectionIssue,retry:clone(retryFeedback),status:{
+            state:(rebound||connectionIssue)&&!active?'needs-attention':task&&state.failures?.[task]?'retrying':({init:'building',initialize:'building',maintain:'maintaining',sync:'syncing',compact:'compacting'}[task??active?.kind]??(stoppedTask?'stopped':retry||Object.values(state.failures??{}).some(f=>['connection','output'].includes(f.reason)&&f.attempts===4)?'waiting-retry':!this.store?.state.initialized?'building':'ready')),
             stage:history?{index:3,total:3,label:'history'}:stages?.books?{index:stages.books.done===stages.books.total?2:1,total:3,label:stages.books.done===stages.books.total?'strategy':'classify'}:null,
             batch:history??stages?.books??null,nextRetryAt:retry?new Date(retry.nextRetryAt).toISOString():null,
             retryReason, waitingReason, stoppedTask:stoppedTask??null, floor:this.store?.state.processed.length??0,
             ignoredFloors:this.store?.state.processed.filter(key=>ignored.has(key)).length??0,
             rememberedFloors:this.store?.state.rememberedKeys?.length??0,updatedAt:state.updatedAt??null,deferredTurn:this.#lazyDeferredTurn,
-        },attention:rebound?{reason:'source-rebound',...rebound}:clone(state.attention??null),capacityPercent:this.#lazyCapacity(),recent:this.settings.lazyMode?clone(state.recent??[]):[]};
+        },attention:rebound?{reason:'source-rebound',...rebound}:connectionIssue??clone(state.attention??null),capacityPercent:this.#lazyCapacity(),recent:this.settings.lazyMode?clone(state.recent??[]):[]};
     }
     async #lazyPlan() {
         const snapshot=this.host.snapshot(),save=this.store?.state;
         if(!save||!snapshot.chatId||!snapshot.bookName||snapshot.group||!snapshot.templateEnabled||!snapshot.messages.length)return [];
-        if(this.#sourceRebound(snapshot))return [];
+        if(this.#sourceRebound(snapshot) || this.#hostProfileRef && this.#hostProfileStatus?.available===false)return [];
         const connection=['raw','tavern'].includes(this.connectionMode)?this.host.auxiliaryReadiness?.():null;
         if(connection?.ready===false)return [];
         if(!save.initialized)return snapshot.messages.some(m=>m.role!=='system'&&(m.regexSkipped||String(m.content??'').trim()))?[{task:'init',reason:'uninitialized'}]:[];
@@ -955,7 +1010,7 @@ export class Controller {
             const current = this.host.snapshot();
             invariant(current.chatId === target.chatId && this.store?.state.chatId === target.chatId, '存档已切换，本次资料读取已作废');
             invariant(current.bookName === target.bookName && this.store.state.bookName === target.bookName,
-                '角色主世界书已改变，请重新扫描后再读取资料；旧资料保留');
+                REBOUND_HINT);
         };
         await this.whenCommitted();
         assertBinding();
@@ -987,6 +1042,7 @@ export class Controller {
             activityClaimed: [...this.#activityClaims.values()].some(claim => claim.chatId === snapshot.chatId),
             presetChoices: clone(this.host.listPresets?.() ?? []),
             entryUndo: (()=>{const undo=entryUndoState(this.store?.state);return undo?{...undo,canUndo:undo.canUndo&&!activities.length&&(undo.kind!=='summary'||(!this.settings.lazyMode&&!this.#worldbookOnly()))}:null;})(),
+            memoryChat: this.#dialogView(snapshot),
             entryProposal: this.#entryProposal ? { id:this.#entryProposal.id, mode:this.#entryProposal.mode,
                 stale:this.#entryProposal.saveId!==this.store?.state.id || this.#entryProposal.revision!==this.store?.state.revision
                     || JSON.stringify(this.#entryProposal.storyKeys)!==JSON.stringify((snapshot.messages??[]).map(m=>m.key)) } : null,
@@ -1008,6 +1064,7 @@ export class Controller {
             authorAlwaysIds: this.store?.state ? Object.values(this.store.state.data.entries).filter(entry => evaluateRules(this.compiledRules, entry).always).map(entry => entry.id) : [],
             gateIds: this.store?.state ? Object.values(this.store.state.data.entries).filter(entry => evaluateRules(this.compiledRules, entry).gate).map(entry => entry.id) : [],
             sourceBook: this.store?.state?.bookName ?? '', connectionMode: this.connectionMode,
+            hostConnections:this.#hostConnectionsView(),
             connection: { mode: this.connectionMode, endpoint: this.#connectionConfig?.endpoint ?? '', model: this.#connectionConfig?.model ?? '', maxOutputTokens: this.#connectionConfig?.maxOutputTokens, hasApiKey: Boolean(this.#connectionConfig?.apiKey), headers: (this.#connectionConfig?.headers ?? []).map(({name}) => ({name})) },
             connectionProfiles: this.#connectionProfiles.map(profile => ({ name: profile.name, endpoint: profile.endpoint, model: profile.model,
                 maxOutputTokens: profile.maxOutputTokens, hasApiKey: Boolean(profile.apiKey), active: sameConnection(profile, this.#connectionConfig) })),
@@ -1033,6 +1090,7 @@ export class Controller {
         this.status = status; this.error = redactDiagnosticSecrets(typeof error === 'string' ? error : String(error?.message ?? ''));
         this.errorInfo = this.error ? { kind: error?.dwmStorage ? (error.kind ?? 'storage') : error?.dwmEntryError ? 'oversize' : auxiliaryFailureReason(error) ?? error?.kind ?? 'unknown',
             ...(error?.dwmRollbackFailed?{action:'rollback'}:{}),
+            ...(error?.kind==='host-profile'?{reason:error.reason}:{}),
             ...(error?.dwmStorageReason?{storageReason:error.dwmStorageReason}:{}),
             ...(error?.dwmStorageFormat ? {storageFormat:error.dwmStorageFormat} : {}), ...(error?.httpStatus ? {status:error.httpStatus} : {}), ...(error?.blockReason ? {code:error.blockReason} : {}), ...(error?.dwmEntryError ? {entry:error.dwmEntryError} : {}) } : null;
         this.#notify();
@@ -1041,7 +1099,15 @@ export class Controller {
         invariant(epoch === this.#epoch && this.host.snapshot().chatId === chatId, '存档已切换，本次处理已作废');
         throwIfAborted(this.#abort.signal);
     }
-    async start() { await this.chatChanged(); if(this.settings.lazyMode)queueMicrotask(()=>this.#lazy.kick({event:true})); return this; }
+    async start() {
+        if(this.#hostProfileRef)await this.refreshHostConnections();
+        for (;;) {
+            try { await this.chatChanged(); break; }
+            catch(error) { if(!error?.dwmLoadSuperseded)throw error; }
+        }
+        if(this.settings.lazyMode)queueMicrotask(()=>this.#lazy.kick({event:true}));
+        return this;
+    }
     async checkWorldbook() {
         const target = this.host.snapshot();
         if (this.#worldbookCheck?.target.chatId === target.chatId && this.#worldbookCheck.target.bookName === target.bookName) return this.#worldbookCheck.promise;
@@ -1076,17 +1142,39 @@ export class Controller {
         this.#notify();
         return task.promise;
     }
+    chatSelectionChanging(chatId) {
+        if(chatId!==(this.host.statusSnapshot?.()??this.host.snapshot()).chatId)return;
+        if(this.store?.state.chatId===chatId && !this.store.state.initialized)return;
+        if(!this.store && !this.#loadedTarget && !this.#loading)return;
+        this.#loading?.abort.abort(Object.assign(new Error('存档已切换，本次载入已作废'),{name:'AbortError',dwmLoadSuperseded:true}));
+        this.#loading=null;
+        this.#detachChat(chatId);
+    }
     chatChanged() {
         const target = this.host.snapshot();
         if (this.#loading?.target.chatId === target.chatId && this.#loading.target.bookName === target.bookName
-            && !this.#loading.abort.signal.aborted) return this.#loading.promise;
-        if (this.#initializing && this.#loadedTarget?.chatId === target.chatId && this.#loadedTarget.bookName === target.bookName) return Promise.resolve();
-        this.#loading?.abort.abort(Object.assign(new Error('存档已切换，本次载入已作废'), { name: 'AbortError' }));
+            && !this.#loading.abort.signal.aborted) {
+            if(this.#loading.sampled && this.#loading.stamp!==this.host.storage.loadStamp?.())this.#loading.refresh=true;
+            return this.#loading.promise;
+        }
+        if (this.#initializing && this.#loadedTarget?.chatId === target.chatId && this.#loadedTarget.bookName === target.bookName && this.store
+            && (!this.host.storage.matchesRevision || this.host.storage.matchesRevision(this.store.state))) return Promise.resolve();
+        this.#loading?.abort.abort(Object.assign(new Error('存档已切换，本次载入已作废'), { name: 'AbortError', dwmLoadSuperseded:true }));
         const loading = { target, abort: new AbortController(), promise: null };
         this.#loading = loading;
         // Publish the promise before notifying subscribers. Card listeners may
         // ask for the scope while this same CHAT_CHANGED event is still running.
-        loading.promise = Promise.resolve().then(() => untilAborted(this.#loadChat(loading), loading.abort.signal)).catch(error => {
+        loading.promise = Promise.resolve().then(async () => {
+            do {
+                loading.sampled=false;loading.refresh=false;
+                try { await untilAborted(this.#loadChat(loading), loading.abort.signal); }
+                catch(error) {
+                    throwIfAborted(loading.abort.signal);
+                    if(!loading.sampled || loading.stamp===this.host.storage.loadStamp?.())throw error;
+                    loading.refresh=true;
+                }
+            } while(loading.refresh);
+        }).catch(error => {
             if (this.#loading === loading && !loading.abort.signal.aborted && this.host.snapshot().chatId === target.chatId
                 && this.host.snapshot().bookName === target.bookName) this.#state('存档载入失败，请检查报错后重新打开聊天', error);
             throw error;
@@ -1095,45 +1183,60 @@ export class Controller {
         });
         return loading.promise;
     }
-    async #loadChat(loading) {
-        this.#lazy?.stop(); this.#lazyDeferredTurn = false; this.#lazyCapacityAttempt = null;
-        throwIfAborted(loading.abort.signal);
-        invariant(this.#loading === loading && this.host.snapshot().chatId === loading.target.chatId
-            && this.host.snapshot().bookName === loading.target.bookName, '存档已切换，本次载入已作废');
+    #detachChat(currentChatId) {
+        this.#lazy?.stop(); this.#lazyDeferredTurn=false; this.#lazyCapacityAttempt=null;
         this.store = null; this.#lazy?.bind();
         this.#loadedTarget = null;
-        this.cancel('正在切换存档', { keepLoading: true });
         // Another CHAT_CHANGED listener may already have claimed this new chat.
         // Revoke old-chat owners only; a newly issued claim remains valid.
-        const currentChatId = this.host.snapshot().chatId;
         for (const [owner, claim] of this.#activityClaims) if (claim.chatId !== currentChatId) this.#activityClaims.delete(owner);
         this.#presetDraft = null;
         this.#applicationDraft = null;
         this.sourceChanges = { changed: false, added: [], removed: [], updated: [] };
-        this.#entryProposal = null;
+        this.#entryProposal = null; this.#dialog={messages:[],pending:false}; this.#dialogProposals.clear(); this.#migration=null;
         this.#autoInitialization = null;
         this.#initializationSourceFingerprint = ''; this.#initializationContextFingerprint = ''; this.#initializationClassificationFingerprint = '';
-        this.#epoch++; this.#retryFeedback = null; this.#nativeRaw = null; this.#streamTask = null; this.scanStages = null; this.sourceSync = null; this.#extraBooks = {}; this.store = null; this.#maintenance = null; this.#initializing = false;
+        this.#retryFeedback = null; this.#nativeRaw = null; this.#streamTask = null; this.scanStages = null; this.sourceSync = null; this.#extraBooks = {};
         this.#autoPostPaused = false;
         this.#pausedPostKeys.clear();
         this.#selectionReuse.clear(); this.#storyTask = null;
         this.diagnostics = { lastPlan: null, lastPreview: null, requests: [] }; this.#compactMarks.clear(); this.#compactAttempts.clear();
         this.mvu = { enabled: this.settings.mvuEnabled, available: false, status: 'unchecked', fields: [], reason: '尚未读取当前聊天' };
+        this.cancel('正在切换存档', {keepLoading:true});
+    }
+    async #loadChat(loading) {
+        const signal=loading.abort.signal;
+        throwIfAborted(signal);
+        invariant(this.#loading===loading && this.host.snapshot().chatId===loading.target.chatId
+            && this.host.snapshot().bookName===loading.target.bookName,'存档已切换，本次载入已作废');
+        this.#detachChat(loading.target.chatId);
+        const nativeRead=this.host.waitForChatRead?.(loading.target.chatId);
+        if(nativeRead && await untilAborted(nativeRead,signal)===false){
+            this.#state('存档载入失败，请检查报错后重新打开聊天');
+            return;
+        }
+        throwIfAborted(signal);
         if (this.host.restoreLegacyWindow) await this.host.restoreLegacyWindow();
         await this.#restoreWindow();
+        throwIfAborted(signal);
         const epoch = this.#epoch, snapshot = this.host.snapshot();
+        invariant(snapshot.chatId===loading.target.chatId && snapshot.bookName===loading.target.bookName,'存档已切换，本次载入已作废');
         if (!snapshot.chatId || !snapshot.bookName) { this.#state(this.host.worldbookStatus?.().message ?? '请选择带主世界书的角色聊天'); return; }
         if (snapshot.group) { this.#state('此开发版先支持单角色聊天'); return; }
         const store = new MemoryStore(this.host.storage, { auditLimit: this.settings.auditLimit });
+        loading.stamp=this.host.storage.loadStamp?.();
+        loading.sampled=true;
+        const superseded=()=>loading.refresh ||= loading.stamp!==this.host.storage.loadStamp?.();
         await untilAborted(store.load(snapshot.chatId, snapshot.bookName, null, { allowBookMismatch: true }), loading.abort.signal);
         this.#assertCurrent(epoch, snapshot.chatId);
         invariant(this.host.snapshot().bookName === snapshot.bookName, '载入期间主世界书已改变，请重新检查');
+        if(superseded())return;
         this.store = store; this.#lazy?.bind();
         this.#loadedTarget = { chatId: snapshot.chatId, bookName: snapshot.bookName };
         if (store.state.bookName !== snapshot.bookName) {
             this.sourceChanges = this.#sourceChangesView(snapshot);
-            this.#state('主世界书已更换，旧资料保留；请备份后重新扫描');
-            this.#initializationNotice('retry', '主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。', true);
+            this.#state(REBOUND_HINT);
+            this.#initializationNotice('retry', REBOUND_HINT, true);
             return;
         }
         let raw;
@@ -1151,7 +1254,10 @@ export class Controller {
             this.#assertCurrent(epoch, snapshot.chatId);
             this.#state('主世界书暂不可读取，等待就绪', error); return;
         }
-        if (store.state.initialized) await store.reconcile(snapshot.messages.map(m => m.key));
+        this.#assertCurrent(epoch,snapshot.chatId);
+        if(superseded())return;
+        // The current native load may have finished while the source book was being read.
+        if (store.state.initialized) await store.reconcile(this.host.snapshot().messages.map(m => m.key));
         this.#assertCurrent(epoch, snapshot.chatId);
         // Replay can cross an incremental source sync; recheck before the window decides.
         if (raw) this.sourceChanges = sourceBookChanges(store.state, raw, this.rules.configEntryUids, this.#extraBooks);
@@ -1192,15 +1298,15 @@ export class Controller {
         if (!this.#sourceRebound()) return;
         this.sourceChanges = this.#sourceChangesView();
         // Reuse existing wording until frontend F1 supplies the final copy.
-        const error = Object.assign(new Error('主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。'),
+        const error = Object.assign(new Error(REBOUND_HINT),
             { kind: 'source-rebound', dwmSourceRebound: true });
-        this.#state('主世界书已更换，旧资料保留；请备份后重新扫描', error);
+        this.#state(REBOUND_HINT, error);
         throw error;
     }
     async #assertSourceCurrent(activity) {
         await this.#loadRules(activity.epoch, activity.chatId, activity.signal);
         this.#assertActivity(activity);
-        invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? '主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。' : '原书已变化：请在“资料”页点“只同步变化的条目”，或备份后重新扫描；旧资料保留，旧处理结果不再采用。');
+        invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? REBOUND_HINT : '原书已变化：请在“资料”页点“只同步变化的条目”，或备份后重新扫描；旧资料保留，旧处理结果不再采用。');
     }
     cancel(reason = '本轮已取消，记忆未变', { keepLoading = false } = {}) {
         const cancelledInitialization = this.#initializing;
@@ -1233,20 +1339,84 @@ export class Controller {
         this.#notify();
         return { executed: true, message: `已获取 ${models.length} 个模型，可在“选择模型”下拉框里挑选` };
     }
-    async updateConnection({ mode = 'raw', endpoint, model, apiKey, maxOutputTokens, headers }) {
+    #rememberHostDisplay(row, force = false) {
+        const display=hostProfileDisplay(row);
+        if(!force && JSON.stringify(display)===JSON.stringify(this.#confirmedHostDisplay) && !this.#saveFailures.has('host-display'))return;
+        this.#confirmedHostDisplay=display;
+        // A failed route write leaves the previous browser selection active on reload.
+        // Keep its receipt intact until both bindings refer to the new selection.
+        if((this.#persistedConnection?.profileId??null)!==this.#hostProfileRef)return;
+        const receipt=display ? {profileId:this.#hostProfileRef,display} : null;
+        try {this.connectionStore?.saveHostDisplay?.(receipt);this.#saveFailures.delete('host-display');}
+        catch(error){this.#connectionFailure(error,'host-display',receipt);}
+    }
+    #hostComparison(){
+        const ref=this.#hostProfileRef;
+        if(!ref)return null;
+        let nativeId;
+        try{nativeId=decodeURIComponent(ref.slice(0,ref.lastIndexOf('~')));}catch{}
+        const selected=this.#hostProfileStatus,reason=selected?.available?null:selected?.reason??'not-loaded';
+        const current=selected?.available ? selected : this.#hostProfiles.available && reason!=='deleted'
+            ? this.#hostProfiles.profiles.find(p=>p.id===nativeId) : null;
+        const before=clone(this.#confirmedHostDisplay),after=hostProfileDisplay(current);
+        return {before,after,reason,changedFields:before&&after?Object.keys(before).filter(key=>before[key]!==after[key]):[],
+            confirmProfileId:reason==='changed' && current?.available && current.profileId!==ref ? current.profileId : null};
+    }
+    #hostConnectionsView(){
+        return {...clone(this.#hostProfiles),selectedId:this.#hostProfileRef,selected:clone(this.#hostProfileStatus),comparison:this.#hostComparison()};
+    }
+    async refreshHostConnections(){
+        const api=this.host.hostConnections, ref=this.#hostProfileRef, serial=++this.#hostRefresh;
+        const list=api?await api.list():{available:false,reason:'unsupported-host',profiles:[]};
+        const selected=ref?(api?await api.inspect(ref):{available:false,reason:'unsupported-host'}):null;
+        if(serial===this.#hostRefresh){
+            this.#hostProfiles=list;
+            if(this.#hostProfileRef===ref){
+                this.#hostProfileStatus=selected;
+                // Older selections can be backfilled only while the original reference still verifies.
+                if(selected?.available && selected.profileId===ref)this.#rememberHostDisplay(selected);
+            }
+            this.#notify();
+        }
+        return this.#hostConnectionsView();
+    }
+    async hostProfileModels(profileId=this.#hostProfileRef){
+        const row=await this.host.hostConnections?.inspect(profileId);
+        return {models:row?.available?[row.model]:[],source:'configured-model',listAvailable:false,reason:row?.available?'list-not-provided':row?.reason??'unsupported-host'};
+    }
+    async confirmHostConnectionChange({selectedId,profileId} = {}){
+        invariant(selectedId && selectedId===this.#hostProfileRef,'host-profile:changed');
+        invariant(!this.#activities.size,'host-profile:busy');
+        const {comparison}=await this.refreshHostConnections();
+        invariant(this.#hostProfileRef===selectedId && comparison?.confirmProfileId && comparison.confirmProfileId===profileId,'host-profile:changed');
+        return this.updateConnection({mode:'host-profile',profileId,expectedSelectedId:selectedId});
+    }
+    async updateConnection({ mode = 'raw', endpoint, model, apiKey, maxOutputTokens, headers, profileId, expectedSelectedId }) {
         invariant(!this.view().activity, '请先停止或等待当前任务完成，再应用连接；当前任务继续运行。');
         // Blank means retain the session key only for the same endpoint. Never
         // forward an existing credential when changing to a different server.
+        if(mode==='host-profile'){
+            const row=await this.host.hostConnections?.inspect(profileId);
+            invariant(row?.available,'host-profile:'+(row?.reason??'unsupported-host'));
+            invariant(!this.#activities.size,'host-profile:busy');
+            if(expectedSelectedId!==undefined)invariant(expectedSelectedId===this.#hostProfileRef,'host-profile:changed');
+            this.#commitConnection(mode,{profileId},row);
+            await this.refreshHostConnections();return {executed:true};
+        }
         const normalizedEndpoint = endpoint?.trim().replace(/\/$/, '');
         const retainedKey = normalizedEndpoint && normalizedEndpoint === this.#connectionConfig?.endpoint ? this.#connectionConfig.apiKey : '';
-        const resolved = resolveHeaders(headers, normalizedEndpoint === this.#connectionConfig?.endpoint ? this.#connectionConfig.headers : []);
+        const resolved = resolveHeaders(headers, normalizedEndpoint && normalizedEndpoint === this.#connectionConfig?.endpoint ? this.#connectionConfig.headers : []);
         this.#commitConnection(mode, { endpoint: normalizedEndpoint, model, apiKey: apiKey || retainedKey, maxOutputTokens, headers: resolved });
     }
-    #commitConnection(mode, input) {
+    #commitConnection(mode, input, confirmedRow) {
+        const priorRef=this.#hostProfileRef;
         const config = this.#applyConnection(mode, input);
-        const saved = ['raw', 'tavern'].includes(mode) ? null : { mode: 'compatible', ...config };
+        if(confirmedRow)this.#hostProfileStatus=confirmedRow;
+        const saved = mode==='host-profile'?{mode,profileId:config.profileId}:['raw', 'tavern'].includes(mode) ? null : { mode: 'compatible', ...config };
         try { this.connectionStore?.save?.(saved); this.#persistedConnection = clone(saved); this.#saveFailures.delete('connection'); }
         catch (error) { this.#connectionFailure(error, 'connection', saved); }
+        this.#rememberHostDisplay(mode==='host-profile' ? confirmedRow??this.#confirmedHostDisplay : null,
+            priorRef!==this.#hostProfileRef || mode==='host-profile');
         this.#state(this.#saveFailures.size ? '连接已切换，仅本次会话有效；本机保存未完成' : '连接已更新');
         this.readinessChanged();
     }
@@ -1466,6 +1636,7 @@ export class Controller {
         invariant(this.store, '请先打开角色聊天');
         invariant(!this.#initializing && !this.#maintenance, '已有处理正在运行');
         const context = this.host.snapshot();
+        invariant(context.chatId===this.store.state.chatId,'存档已经切换');
         invariant(context.templateEnabled, templateHint(context.templateStatus));
         invariant(!this.store.state.data.scopeContext?.deferPost && !context.generating, '请等待本轮正文与状态保存完成，再开始初始化');
         const epoch = this.#epoch, targetStore = this.store;
@@ -1835,7 +2006,7 @@ export class Controller {
             this.#state('正在维护');
             try {
                 await this.#loadRules(epoch, store.state.chatId, signal);
-                invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? '主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。' : '原书已变化：请在“资料”页点“只同步变化的条目”，或备份后在设置中重新扫描；旧动态资料保留。');
+                invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? REBOUND_HINT : '原书已变化：请在“资料”页点“只同步变化的条目”，或备份后在设置中重新扫描；旧动态资料保留。');
                 const messages = this.host.snapshot().messages;
                 await this.#saveActivity(activity, () => store.reconcile(messages.map(m => m.key)));
                 const eligible = automatic ? messages.slice(0, this.#maintenanceSchedule({ messages }).eligibleEnd) : messages;
@@ -1949,7 +2120,8 @@ export class Controller {
         const names = [...new Set([...Object.values(save?.base.entries ?? {}), ...Object.values(save?.data.entries ?? {})].map(e=>e.source?.book).filter(book=>book&&book!==snapshot.bookName))];
         const extraBooks = Object.fromEntries(await Promise.all(names.map(async book=>{try{return [book,await this.host.loadWorldbook(book)]}catch{return [book,null]}})));
         unchanged();
-        const sourceChanged = sourceBookChanges(save, rawEntries, rules.configEntryUids, extraBooks).changed;
+        const rebound = this.#sourceRebound(snapshot);
+        const sourceChanged = Boolean(rebound) || sourceBookChanges(save, rawEntries, rules.configEntryUids, extraBooks).changed;
         // Selection and injection read the book's live switches; maintenance does not.
         const liveSave = nativeSwitchOverlay(save, rawEntries, extraBooks);
         let projection = null;
@@ -1966,7 +2138,7 @@ export class Controller {
         const result = buildPromptPreview({ snapshot, save: this.#excludeDatabaseEntries(save, rawEntries, extraBooks), selectionSave: gate.save, settings, rules, compiledRules, rawEntries:rawEntries.filter(e=>!excludeExport(save,e)), eligible,
             connectionMode: this.connectionMode, observedState,
             busy: { initializing: this.#initializing, maintaining: Boolean(this.#maintenance), compacting: this.#compacting } });
-        const sourceWarning = '原书已变化：旧基准的前置、后置和记忆注入暂不可用。请先导出聊天 JSONL 备份并重新扫描，或在发送时明确选择按原书发送。';
+        const sourceWarning = rebound ? REBOUND_HINT : '原书已变化：旧基准的前置、后置和记忆注入暂不可用。请先导出聊天 JSONL 备份并重新扫描，或在发送时明确选择按原书发送。';
         if (sourceChanged) {
             result.warnings.push(sourceWarning);
             for (const stage of result.stages) if (['fish-select', 'fish-maintain'].includes(stage.agent.id)) {
@@ -2065,7 +2237,11 @@ export class Controller {
     async #buildPlan(activity, { readSnapshot = () => this.host.snapshot(), project = false, reuseSelection = false, generationType = 'normal', reroll } = {}) {
         invariant(this.store?.state.initialized, '请先完成初始化');
         this.#assertActivity(activity);
-        invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? '主世界书已更换，本轮可以按原世界书发送。请先导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档。' : '原书已变化：请先在“资料”页同步变化的条目，或选择本轮按原世界书发送。');
+        invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? REBOUND_HINT : '原书已变化：请先在“资料”页同步变化的条目，或选择本轮按原世界书发送。');
+        if(this.#hostProfileRef){
+            const available=await this.host.hostConnections?.inspect(this.#hostProfileRef);
+            if(!available?.available)throw Object.assign(new Error('host-profile:'+(available?.reason??'unsupported-host')),{kind:'host-profile',reason:available?.reason??'unsupported-host'});
+        }
         const snapshot = readSnapshot(), stored = nativeSwitchOverlay(project ? this.store.project(snapshot.messages.map(m => m.key)) : this.store.snapshot(), this.#nativeRaw, this.#extraBooks);
         const rules = entry => evaluateRules(this.compiledRules, entry), readable = snapshot.messages.filter(isReadableMessage);
         // Gated entries never reach the catalog, so selection spends no slot on
@@ -2282,6 +2458,75 @@ export class Controller {
      * source; entries both the author and the story changed are merged by the
      * model from the old source, the new source and the current version.
      * Protected text is never sent. Removed entries are dropped. */
+    #checkMigrationIdle(ownActivity) {
+        const busy = [...this.#activities.values()].some(activity=>activity!==ownActivity)
+            || this.#loading || this.host.snapshot().generating || this.store?.state.data.scopeContext?.deferPost;
+        invariant(!busy, 'migration:busy');
+    }
+    async previewBookMigration() {
+        this.#checkMigrationIdle();
+        const at=this.host.snapshot(), store=this.store, previous=store?.state;
+        invariant(previous?.initialized && previous.chatId===at.chatId && this.#sourceRebound(at),'migration:unavailable');
+        const activity=this.#beginActivity('migration-preview','对照新旧世界书');
+        try {
+            const raw=await this.host.loadWorldbook(at.bookName),marker=this.host.worldbookExportMarker?.(raw);
+            const plan=compareMigration(previous,raw,at.bookName,marker);
+            const stamp=await initializationFingerprint({raw,marker});
+            this.#assertActivity(activity);this.#checkMigrationIdle(activity);
+            invariant(store===this.store && previous===store.state && this.host.snapshot().bookName===at.bookName,'migration:stale');
+            this.#migration={plan, stamp, previous, keys:at.messages.map(m=>m.key)};
+            return clone(plan);
+        } finally { this.#endActivity(activity); }
+    }
+    async applyBookMigration({planId, decisions={}}) {
+        this.#checkMigrationIdle();
+        const held=this.#migration, store=this.store;
+        invariant(held && held.plan.planId===planId,'migration:stale');
+        const {plan,previous,stamp,keys}=held, activity=this.#beginActivity('migration','换书迁移');
+        const progress=(phase, done, total)=>{
+            this.#assertActivity(activity);
+            this.progress={stage:'migration',phase,done,total};
+            this.#notify();
+        };
+        const check=()=>{
+            this.#assertActivity(activity);this.#checkMigrationIdle(activity);const at=this.host.snapshot();
+            invariant(this.#migration===held && store===this.store && store.state===previous && at.bookName===plan.newBook
+                && keys.length===at.messages.length
+                && keys.every((k,i)=>at.messages[i].key===k),'migration:stale');
+        };
+        const read=async()=>{check();const raw=await this.host.loadWorldbook(plan.newBook);
+            invariant(await initializationFingerprint({raw,marker:this.host.worldbookExportMarker?.(raw)})===stamp,'migration:source-changed');check();return raw;};
+        try{
+            progress('prepare',0,1);
+            const raw=await read(),rules=discoverRules(raw),connection=this.#connectionToken,options=JSON.stringify(this.#appliedRequestInputs(store));
+            progress('prepare',1,1);
+            const scan=async entries=>{
+                const {pending,settled}=prescan(entries), classified=[...settled.values()];
+                const groups=batches(pending,this.settings.sourceBatchChars,entryText,INITIALIZATION_BATCH_ITEMS);
+                progress('classify',0,groups.length);
+                for(const [i,group] of groups.entries()){
+                    check();invariant(connection===this.#connectionToken,'migration:connection-changed');
+                    const r=await classifyEntries(this.client,group,rules.naturalLanguage,activity.signal,{batchChars:this.settings.sourceBatchChars});
+                    classified.push(...r.entries);progress('classify',i+1,groups.length);
+                }
+                return classified;
+            };
+            const result=await migratedArchive(previous,raw,plan,decisions,scan,items=>mergeSourceUpdates(this.client,items,activity.signal,(done,total)=>progress('merge',done,total)));
+            progress('verify',0,1);await read();invariant(connection===this.#connectionToken && options===JSON.stringify(this.#appliedRequestInputs(store)), 'migration:connection-changed');
+            progress('verify',1,1);
+            await this.#saveActivity(activity,async()=>{
+                progress('save',0,1);
+                await store.migrateBook(result.draft,previous,check);
+                progress('save',1,1);
+            });
+            this.#assertActivity(activity);this.#migration=null;this.#selectionReuse.clear();this.host.clearPlan();
+            this.#nativeRaw=raw;this.rules=rules;this.compiledRules=compileRules(rules.script);
+            this.#loadedTarget={chatId:previous.chatId,bookName:plan.newBook};
+            this.sourceChanges=sourceBookChanges(store.state,raw,rules.configEntryUids,this.#extraBooks);
+            this.#autoInitialization=null;this.#state('可用');
+            return {executed:true,held:result.held,scanned:result.scanned,retained:result.retained,removed:result.removed};
+        }finally{if(activity.epoch===this.#epoch)this.progress=null;this.#endActivity(activity);}
+    }
     async syncSourceChanges({ sourceBook } = {}) {
         this.#assertSourceBinding();
         if (!sourceBook && this.store?.state.initialized) {
@@ -2436,6 +2681,7 @@ export class Controller {
     }
     exportMemory() {
         invariant(this.store?.state.initialized && !this.#initializing && !this.view().activity, '请等待当前任务完成后导出');
+        invariant(this.store.state.chatId===this.host.snapshot().chatId,'存档已经切换');
         return exportMemoryWorldbook(this.store.snapshot());
     }
     async reuseWorldbookPreview(bookName) {
@@ -2708,6 +2954,171 @@ export class Controller {
         const busy=this.#activities.size>0;
         return {...state,...(busy?{canEdit:false,canUndo:false,reason:'busy'}:{})};
     }
+    #dialogAvailability(at) {
+        const store=this.store;
+        if(this.settings.lazyMode)return 'lazy-mode';
+        if(!at.chatId||!store||at.chatId!==store.state.chatId)return 'chat-unavailable';
+        if(!store.state.initialized)return 'uninitialized';
+        if(this.#sourceRebound(at))return 'source-rebound';
+        if(this.sourceChanges.changed)return 'source-changed';
+        if(this.#activities.size)return 'busy';
+        if(at.generating)return 'generating';
+        if(store.state.data.scopeContext?.deferPost)return 'scope-pending';
+        return null;
+    }
+    #dialogView(snapshot) {
+        const chat=clone(this.#dialog),reason=this.#dialogAvailability(snapshot);
+        chat.availability={available:reason===null,reason};
+        const receipts=new Map();
+        if(this.store?.state.chatId===snapshot.chatId)for(const commit of this.store.state.journal){
+            const r=commit.dialogReceipt;if(r)receipts.set(r.proposalId,r);
+        }
+        chat.receipts=clone([...receipts.values()]);
+        for(const m of chat.messages){
+            const p=m.proposal, held=this.#dialogProposals.get(p?.id);
+            if(!p)continue;
+            if(receipts.get(p.id)?.state==='undone')p.state='undone';
+            if(p.state==='open' && (!held || held.save!==this.store?.state || this.#sourceRebound(snapshot)
+                || held.keys.length!==snapshot.messages.length || !held.keys.every((key,i)=>snapshot.messages[i].key===key)))p.state='stale';
+        }
+        return chat;
+    }
+    #dialogReady() {
+        const reason=this.#dialogAvailability(this.host.snapshot());
+        if(reason==='source-rebound')this.#assertSourceBinding();
+        invariant(!reason, ['lazy-mode','uninitialized','chat-unavailable'].includes(reason)?'dialog:unavailable':'dialog:'+reason);
+        return this.store;
+    }
+    #dialogConversation(){
+        return this.#dialog.messages.map(({role,text,proposal})=>({role,text,...(proposal?{proposal:{id:proposal.id,state:proposal.state,count:proposal.changes.length}}:{})}));
+    }
+    #priorDialogChanges(units){
+        const prior=this.#dialog.messages.findLast(m=>m.proposal)?.proposal;
+        if(!prior)return [];
+        const targets=new Set(units.map(u=>u.target).filter(Boolean));
+        return prior.changes.filter(c=>c.target?targets.has(c.target):units.some(u=>!u.target&&u.scopeId===c.scopeId&&u.field===c.kind))
+            .map(({id,title,kind,target,before,after,refused})=>({id,title,kind,target,before:typeof before==='string'?before.slice(0,300):before,
+                after:typeof after==='string'?after.slice(0,300):after,refused}));
+    }
+    memoryChatEstimate(text='') {
+        const store=this.#dialogReady(), book=dialogBook(this.#guarded(store.state),this.compiledRules);
+        const conversation=this.#dialogConversation();
+        const groups=dialogBatches(book.units),requests=groups.map((units,i)=>{
+            const r=dialogRequest(text,conversation,units,true), prior=this.#priorDialogChanges(units);
+            if(prior.length)r.input.priorChanges=prior;return r;});
+        return {entries:Object.keys(store.state.data.entries).length,batches:groups.length,
+            inputChars:requests.reduce((n,r)=>{const w=applyPresetApplication(applyAuxiliaryPreferences(r,this.#auxiliaryPreferences()),this.#applicationEntries());
+                return n+requestMessages({...w,input:serializeAgentInput(w.input)}).reduce((a,m)=>a+m.content.length,0);},0)};
+    }
+    async memoryChat(action) {
+        const store=this.#dialogReady(), snapshot=store.state, keys=this.host.snapshot().messages.map(m=>m.key);
+        const chat=this.#dialog, held=this.#dialogProposals.get(action.proposalId);
+        if(action.type==='reset'){this.#dialog={messages:[],pending:false};this.#dialogProposals.clear();this.#notify();return {executed:true};}
+        if(action.type==='drop'){invariant(held?.proposal.state==='open','dialog:stale');held.proposal.state='dropped';this.#dialogProposals.delete(action.proposalId);this.#notify();return {executed:true};}
+        const activity=this.#beginActivity('memory-dialog','memory-dialog');
+        const check=()=>{this.#assertActivity(activity);this.#assertSourceBinding();
+            invariant(this.store===store && store.state===snapshot && chat===this.#dialog && !this.settings.lazyMode
+                && JSON.stringify(keys)===JSON.stringify(this.host.snapshot().messages.map(m=>m.key)), 'dialog:stale');};
+        const commit=async(p,ids)=>{
+            check();invariant(p?.save===snapshot && p.proposal.state==='open' && p.keys.length===keys.length && isPrefix(p.keys,keys) &&
+                JSON.stringify(this.rules)===p.rules && Array.isArray(ids)&&ids.length && new Set(ids).size===ids.length,'dialog:stale');
+            const chosen=new Set(ids), changes=p.changes.filter(c=>chosen.has(c.id)&&!c.refused);
+            invariant(changes.length===ids.length,'dialog:selection');
+            const undoId=await this.#saveActivity(activity,()=>store.commitDialog(changes,{snapshot,keys,proposalId:p.proposal.id,rules:this.compiledRules,ruleIdentity:JSON.stringify(this.rules),check}));
+            p.proposal.state='saved';p.proposal.undoId=undoId;p.proposal.appliedIds=ids.slice();
+            this.#selectionReuse.invalidate();this.host.clearPlan();return {executed:true,undoId};
+        };
+        try {
+            await this.#assertSourceCurrent(activity);check();
+            if(action.type==='apply')return await commit(held,action.changeIds);
+            invariant(['send','regenerate'].includes(action.type),'dialog:action');
+            const instruction=action.type==='send'?action.text:held?.instruction;
+            invariant(typeof instruction==='string'&&instruction.trim(),'dialog:instruction');
+            const conversation=this.#dialogConversation();
+            if(action.type==='regenerate'&&held.proposal.state==='open')held.proposal.state='dropped';
+            chat.messages.push({role:'user',text:instruction});chat.pending=true;
+            const rules=JSON.stringify(this.rules), book=dialogBook(this.#guarded(snapshot),this.compiledRules);
+            const groups=dialogBatches(book.units),changes=[],replies=[], readings=[];
+            const duplicate=new Set(),ranges=new Map(),deleted=new Set(),edited=new Set();
+            let stopped=null,completed=0,memo='';
+            const seenUnits=new Set();
+            const progress=chat.requestProgress={state:'running',startedRequests:0,completedRequests:0,successfulRequests:0,failedRequests:0,totalRequests:groups.length,reason:null};
+            const stopReason=error=>error?.dwmCancelled || error?.name==='AbortError'?'stopped':
+                auxiliaryFailureReason(error)??error?.dwmStreamFault??error?.reason??error?.kind??(error instanceof TypeError?'network':'batch-failed');
+            this.#notify();
+            const run=async (units,cursor='',pages=new Set())=>{
+                check();const request=dialogRequest(instruction,conversation,units,true);
+                const prior=this.#priorDialogChanges(units);if(prior.length)request.input.priorChanges=prior;
+                if(memo)request.input.memo=memo;
+                if(cursor)request.input.continuation=cursor;
+                for(const unit of units)seenUnits.add(unit.key);
+                const countBefore=changes.length;
+                const start=Date.now();let answer;progress.startedRequests++;this.#notify();
+                try {answer=await this.client.completeValidated({...request,signal:activity.signal},r=>{
+                    invariant(typeof r.reply==='string'&&Array.isArray(r.changes),'dialog:format');return r;});}
+                catch(error){
+                    progress.completedRequests++;progress.failedRequests++;
+                    const failed=this.diagnostics.requests.at(-1);
+                    readings.push({units:units.length,inputChars:failed?.inputChars??request.system.length+serializeAgentInput(request.input).length,ms:Date.now()-start,failed:true});
+                    if(units.length>1 && (error.dwmStreamFault==='length'||error.dwmResponseKind==='incomplete')){
+                        progress.totalRequests+=2;
+                        const mid=Math.ceil(units.length/2);await run(units.slice(0,mid));await run(units.slice(mid));return;
+                    }
+                    if (error.dwmStreamFault==='length'||error.dwmResponseKind==='incomplete'){stopped='incomplete';return;}
+                    progress.reason=stopReason(error);throw error;
+                }
+                progress.completedRequests++;progress.successfulRequests++;
+                check();
+                const actual=this.diagnostics.requests.at(-1);
+                readings.push({units:units.length,inputChars:actual?.task==='memoryDialog'?actual.inputChars:request.system.length+serializeAgentInput(request.input).length,ms:Date.now()-start});
+                if(answer.reply && !replies.includes(answer.reply))replies.push(answer.reply);
+                for(const raw of answer.changes){
+                    const proposal=dialogChange(raw,book,seenUnits,snapshot,this.compiledRules,true);
+                    const occurrences=proposal.positions?.length>1?proposal.positions.map(offset=>({...proposal,id:uid('change'),offset,positions:[offset]})):[proposal];
+                    for(const c of occurrences){
+                        const signature=JSON.stringify({...c,id:null,entry:c.entry?{...c.entry,id:null}:undefined});
+                        if(duplicate.has(signature))continue;duplicate.add(signature);
+                        if(!c.refused){
+                            if(c.target&&(deleted.has(c.target)||c.kind==='delete'&&edited.has(c.target)))Object.assign(c,{refused:true,reason:'conflict'});
+                            else if(c.kind==='delete')deleted.add(c.target);
+                            else if(c.op==='replace'){
+                                const k=JSON.stringify([c.target,c.scopeId,c.field,c.index,c.part,c.segmentId]), prior=ranges.get(k)??[];
+                                const start=c.positions[0],end=start+Math.max(1,c.before.length);
+                                if(prior.some(([x,y])=>start<y&&x<end))Object.assign(c,{refused:true,reason:'overlap'});
+                                else{prior.push([start,end]);ranges.set(k,prior);if(c.target)edited.add(c.target);}
+                            }
+                        }
+                        changes.push(c);
+                    }
+                }
+                if(typeof answer.memo==='string')memo=answer.memo.slice(0,4000);
+                if(answer.nextCursor){
+                    const token=String(answer.nextCursor);
+                    if(pages.has(token)||countBefore===changes.length||token.length>2000){stopped='no-progress';return;}
+                    progress.totalRequests++;pages.add(token);await run(units,token,pages);return;
+                }
+                completed+=units.length;
+            };
+            try{for(const group of groups){await run(group);}}
+            catch(error){if(!completed||activity.signal.aborted)throw error;stopped=stopReason(error);}
+            await this.#assertSourceCurrent(activity);check();invariant(JSON.stringify(this.rules)===rules,'dialog:stale');
+            progress.state=stopped?'partial':'completed';progress.reason=stopped;
+            const proposal={id:uid('dialog'),state:'open',requestProgress:clone(progress),partialReason:stopped,changes:changes.map(({entry,positions,...c})=>c),partial:Boolean(stopped),completed,total:book.units.length,readings};
+            const message={role:'assistant',text:replies.join('\n'),readings,...(changes.length||stopped?{proposal}:{})};
+            chat.messages.push(message);
+            if(message.proposal)this.#dialogProposals.set(proposal.id,{proposal,changes,instruction,save:snapshot,keys,rules});
+            const accepted=changes.filter(c=>!c.refused).map(c=>c.id);
+            if(action.autoApply===true&&!stopped&&accepted.length)await commit(this.#dialogProposals.get(proposal.id),accepted);
+            return {executed:true,proposal:clone(message.proposal),reply:message.text,partial:stopped,readings};
+        } catch(error) {
+            const p=chat.requestProgress;
+            if(chat.pending && p?.state==='running'){
+                p.reason=p.reason??(activity.signal.aborted?'stopped':auxiliaryFailureReason(error)??error.kind??'batch-failed');
+                p.state=p.reason==='stopped'?'stopped':'failed';
+            }
+            throw error;
+        } finally {chat.pending=false;this.#endActivity(activity);}
+    }
     async proposeEntryChange({ mode, ids }) {
         if (!this.store?.state.initialized || this.view().activity) throw entryChangeIssue('busy');
         this.#assertSourceBinding(); this.#entryProposal = null;
@@ -2804,6 +3215,11 @@ export class Controller {
     }
 
     async manual(action) {
+        if(action.type==='entry-change-undo'&&this.store?.state.entryChanges?.undo?.kind==='dialog'){
+            invariant(!this.settings.lazyMode,'dialog:unavailable');
+            await this.#loadRules();
+            invariant(!this.sourceChanges.changed && this.store.state.entryChanges.undo.rules===JSON.stringify(this.rules),'dialog:stale');
+        }
         if (action.type === 'summary-edit' || (action.type === 'entry-change-undo' && entryUndoState(this.store?.state)?.kind === 'summary')) {
             return this.#manualSummary(action);
         }
@@ -2819,7 +3235,7 @@ export class Controller {
         }
         if (['reset', 'restore-entry'].includes(action.type)) {
             await this.#loadRules();
-            invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? '主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。' : '原书已变化，旧基准不能当作新版重置；请先同步变化的条目。');
+            invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? REBOUND_HINT : '原书已变化，旧基准不能当作新版重置；请先同步变化的条目。');
         }
         const entry = this.store.state.data.entries[action.id];
         if (entry && ['edit', 'classify'].includes(action.type)) {
@@ -2930,7 +3346,7 @@ export class Controller {
         this.#state('正在整理历史事件');
         try {
             await this.#loadRules(epoch, base.chatId, activity.signal);
-            invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? '主世界书已更换。请先在酒馆导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档；扫描成功前保留旧资料。' : '原书已变化，请先同步变化的条目。');
+            invariant(!this.sourceChanges.changed, this.sourceChanges.rebound ? REBOUND_HINT : '原书已变化，请先同步变化的条目。');
             const result = await compact(this.client, this.#guarded(nativeSwitchOverlay(base,this.#nativeRaw,this.#extraBooks)), activity.signal, scopeId, {summaryLength:this.settings.summaryLength});
             this.#assertActivity(activity);
             await this.#assertSourceCurrent(activity);

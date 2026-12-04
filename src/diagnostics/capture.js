@@ -63,12 +63,12 @@ export function externalLabel(type) {
     return '酒馆 / 外部模型调用';
 }
 
-export function installCapture({ target = globalThis, store, context = () => ({}), provenance = () => [], maxResponseChars = 1500000, readTimeoutMs = 300000 } = {}) {
+export function installCapture({ target = globalThis, store, onChatRead, context = () => ({}), provenance = () => [], maxResponseChars = 1500000, readTimeoutMs = 300000 } = {}) {
     const original = target.fetch; const intents = new Set(), readers = new Set();
     let disposed = false;
     const change = (method, ...args) => safe(() => store[method](...args));
     const register = ({ purpose, label, source = '鱼忆', system, input, automatic, head, tail }) => {
-        const intent = { label: label ?? TASKS[purpose] ?? purpose ?? '辅助调用', source, system: String(system ?? ''), input: typeof input === 'string' ? input : serializeAgentInput(input), recordIds: [], automatic };
+        const intent = { purpose, label: label ?? TASKS[purpose] ?? purpose ?? '辅助调用', source, system: String(system ?? ''), input: typeof input === 'string' ? input : serializeAgentInput(input), recordIds: [], automatic };
         if (purpose && source === '鱼忆') {
             intent.wire = requestMessages({system:intent.system, input:intent.input, head, tail});
             intent.literalInput = safe(() => JSON.stringify(JSON.parse(intent.input)), null);
@@ -125,7 +125,25 @@ export function installCapture({ target = globalThis, store, context = () => ({}
         if (disposed) return original.apply(this, arguments);
         const route = modelRoute(input, target.location?.href ?? 'http://localhost');
         const method = init?.method ?? input?.method ?? 'GET';
-        if (!route || String(method).toUpperCase() !== 'POST') return original.apply(this, arguments);
+        if (!route || String(method).toUpperCase() !== 'POST') {
+            // ST changes the active filename before this read and emits CHAT_CHANGED after rendering.
+            // Notify the binding observer only. Chat reads are never captured as trace records.
+            let readFailed;
+            if(onChatRead && String(method).toUpperCase()==='POST' && typeof init?.body==='string'){
+                const base=target.location?.href??'http://localhost';
+                const local=safe(()=>new URL(base));
+                const url=safe(()=>new URL(typeof input==='string'||input instanceof URL?input:input?.url,base));
+                if(local && url?.pathname==='/api/chats/get' && url.protocol===local.protocol && url.host===local.host){
+                    readFailed=safe(()=>{const {file_name,avatar_url}=JSON.parse(init.body);return onChatRead(file_name,avatar_url);});
+                }
+            }
+            if(typeof readFailed!=='function')return original.apply(this, arguments);
+            try {
+                const result=original.apply(this, arguments);
+                Promise.resolve(result).then(response=>{if(response?.ok===false)safe(readFailed);},()=>safe(readFailed));
+                return result;
+            } catch(error){safe(readFailed);throw error;}
+        }
         let id, intent;
         const requestText = typeof init?.body === 'string' ? init.body : undefined;
         const request = requestText !== undefined ? safe(() => JSON.parse(requestText), { captureError: '请求体不是有效 JSON，未记录未解析配置。' })
@@ -134,7 +152,7 @@ export function installCapture({ target = globalThis, store, context = () => ({}
         if (route.transport === 'browser-api' && request && !request.messages && !request.input && !request.prompt) return original.apply(this, arguments);
         intent = safe(() => identify(request));
         id = change('start', { ...route, request, context: safe(context, {}), provenance: safe(() => matchedProvenance(request), []),
-            ...(intent?.requestShapeChanged ? { requestShapeChanged: true } : {}), ...(intent?.automatic?{automatic:intent.automatic}:{}), source: intent?.source ?? '来源未确认', label: intent?.label ?? externalLabel(request?.type), kind: request?.type ?? 'unknown',
+            ...(intent?.requestShapeChanged ? { requestShapeChanged: true } : {}), ...(intent?.automatic?{automatic:intent.automatic}:{}), ...(intent?.purpose ? {task:intent.purpose} : {}), source: intent?.source ?? '来源未确认', label: intent?.label ?? externalLabel(request?.type), kind: request?.type ?? 'unknown',
             captureNote: note(route, intent) });
         if (intent && id) intent.recordIds.push(id);
         if (request === null && input?.clone) {
@@ -156,7 +174,7 @@ export function installCapture({ target = globalThis, store, context = () => ({}
                 const body = safe(() => JSON.parse(text), { captureError: '请求体不是有效 JSON，未记录未解析配置。' });
                 const match = safe(() => identify(body));
                 if (match && id) match.recordIds.push(id);
-                change('update', id, { request: body, provenance: safe(() => matchedProvenance(body), []), ...(match ? { label: match.label, source: match.source, ...(match.requestShapeChanged ? { requestShapeChanged:true, captureNote:note(route, match) } : {}), ...(match.automatic?{automatic:match.automatic}:{}) } : {}) });
+                change('update', id, { request: body, provenance: safe(() => matchedProvenance(body), []), ...(match ? { ...(match.purpose ? {task:match.purpose} : {}), label: match.label, source: match.source, ...(match.requestShapeChanged ? { requestShapeChanged:true, captureNote:note(route, match) } : {}), ...(match.automatic?{automatic:match.automatic}:{}) } : {}) });
             })().catch(() => change('update', id, { captureNote: '无法读取请求体；响应仍会记录。' })));
         }
         let operation;

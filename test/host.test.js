@@ -638,3 +638,23 @@ test('CHAT_CHANGED returns the load promise so later host listeners wait for cur
     await new Promise(resolve => setImmediate(resolve)); assert.equal(laterRan, false);
     loading.resolve(); await changing; assert.equal(laterRan, true); dispose();
 });
+
+test('D43 foreign in-memory headers must match a persisted branch; equal revisions alone cannot authorize adoption', async()=>{
+    const f=fixture();f.live.characters[0].name='Character';f.live.getRequestHeaders=()=>({});
+    const foreign={schema:2,id:'memory-A',chatId:'character:avatar.png:parent',revision:7};
+    const {createSave}=await import('../src/core/state.js');
+    Object.assign(foreign,createSave(foreign.chatId,'main'),{id:'memory-A',revision:7,initialized:true});foreign.data.summary='only the parent';
+    f.live.chatMetadata={dwm:foreign,integrity:'inherited'};
+    const disk=[{chat_metadata:structuredClone(f.live.chatMetadata)},...structuredClone(f.live.chat)];
+    const requests=[];const host=await createSillyTavernHost({...f.deps,save:undefined,fetch:async(url,init)=>{
+        requests.push([url,JSON.parse(init.body).file_name]);return Response.json(disk);
+    }});
+    const id=host.snapshot().chatId;
+    assert.equal((await host.storage.read(id)).id,'memory-A');
+    disk[1].mes='other floor';await assert.rejects(host.storage.read(id),e=>e.dwmStorageReason==='chat-header-mismatch');disk[1].mes=f.live.chat[0].mes;
+    disk[0].chat_metadata.dwm.id='memory-B';
+    await assert.rejects(host.storage.read(id),e=>e.dwmStorageReason==='chat-header-mismatch');
+    await assert.rejects(host.storage.write(id,{revision:8,id:'memory-A'},7),e=>e.dwmStorageReason==='chat-header-mismatch');
+    assert.ok(requests.every(([url,file])=>url==='/api/chats/get' && file===f.live.chatId));
+    assert.equal(f.live.chatMetadata.dwm.id,'memory-A');assert.equal(disk[0].chat_metadata.dwm.id,'memory-B');
+});

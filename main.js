@@ -13,7 +13,7 @@ import { createFallbackDialog } from './src/ui/fallback-dialog.js';
 import { createRerollDialog } from './src/ui/reroll-dialog.js';
 
 // Loaded by index.js. Keep in step with manifest.json; test/version.test.js checks it.
-const PLUGIN_VERSION = '1.1.7';
+const PLUGIN_VERSION = '1.2.0';
 
 async function boot() {
     if (!globalThis.SillyTavern?.getContext || document.getElementById('dynamic-world-memory')) return;
@@ -27,7 +27,7 @@ async function boot() {
     if (types?.WORLD_INFO_ACTIVATED) events?.on(types.WORLD_INFO_ACTIVATED, activated);
     if (types?.CHAT_CHANGED) events?.on(types.CHAT_CHANGED, changed);
     const openai = await import('/scripts/openai.js').catch(() => ({}));
-    host.traceCapture = installCapture({ store: traces,
+    host.traceCapture = installCapture({ store: traces, onChatRead: host.observeChatRead,
         context: () => {
             const live = SillyTavern.getContext();
             return { chatId: live.getCurrentChatId?.() ?? live.chatId ?? '', character: live.name2 ?? '', memoryChatId: host.snapshot().chatId, messageCount: live.chat?.length ?? 0 };
@@ -50,6 +50,11 @@ async function boot() {
         key: 'dwm:auxiliary-connection',
         load() { return JSON.parse(globalThis.localStorage?.getItem(this.key) ?? 'null'); },
         save(value) { if (value) globalThis.localStorage?.setItem(this.key, JSON.stringify(value)); else globalThis.localStorage?.removeItem(this.key); },
+        loadHostDisplay() { return JSON.parse(globalThis.localStorage?.getItem('dwm:host-profile-display') ?? 'null'); },
+        saveHostDisplay(value) {
+            if(value)globalThis.localStorage?.setItem('dwm:host-profile-display',JSON.stringify(value));
+            else globalThis.localStorage?.removeItem('dwm:host-profile-display');
+        },
         profilesKey: 'dwm:auxiliary-connection-profiles',
         loadProfiles() { return JSON.parse(globalThis.localStorage?.getItem(this.profilesKey) ?? '[]'); },
         saveProfiles(list) { if (list.length) globalThis.localStorage?.setItem(this.profilesKey, JSON.stringify(list)); else globalThis.localStorage?.removeItem(this.profilesKey); },

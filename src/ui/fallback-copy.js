@@ -7,7 +7,7 @@ export function fallbackCopy(error = {}) {
     const status = Number.isInteger(error?.httpStatus) ? `（HTTP ${error.httpStatus}）` : '';
     if (error?.dwmSourceRebound || error?.kind === 'source-rebound') return {
         reason: 'rebound', title: '主世界书已更换',
-        body: '鱼忆的记忆建立在原来的世界书上，换书后需要先导出本聊天备份，再在鱼忆的“设置 → 高级”中重新扫描整个存档。这一轮可以先按原世界书发送，剧情不受影响。',
+        body: '鱼忆的记忆建立在原来的世界书上。换书后，可在鱼忆的“资料”页对照新旧世界书并迁移，或先导出本聊天备份，再在“设置 → 高级”中重新扫描整个存档。这一轮可以先按原世界书发送，剧情不受影响。',
         actions: ['original', 'open', 'cancel'], primary: 'original' };
     if (/^原书已变化/.test(message)) return {
         reason: 'source', title: '原世界书有更新，需要先同步',

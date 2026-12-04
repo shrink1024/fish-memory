@@ -54,6 +54,12 @@ export async function generateAuxiliary({ params, context, script, openai, textg
     if (typeof data.n === 'number') data.n = 1;
     else delete data.n;
     if (templateStops.length) { data.stop = templateStops; data.stopping_strings = templateStops; }
+    return postAuxiliary({params,context,script,fetchImpl,api,data,url});
+}
+
+/** Both native connection modes use this same abort, SSE and HTTP error path. */
+export async function postAuxiliary({ params, context, script, fetchImpl, api, data, url }) {
+    const signal = params.signal;
     throwIfAborted(signal);
     const response = await fetchAuxiliary(fetchImpl, url, { method: 'POST', headers: context.getRequestHeaders?.() ?? script.getRequestHeaders?.(),
         body: JSON.stringify(data), signal });

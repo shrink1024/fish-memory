@@ -1,6 +1,6 @@
 import { summaryUndoState } from './summary-edits.js';
 import { clone, uid } from './util.js';
-import { createEntry, entryScope, entryTier, entryText } from './state.js';
+import { createEntry, entryScope, entryTier, entryText, scopeInventory, scopeSummary, GLOBAL_SCOPE } from './state.js';
 
 export const entryChangeIssue = code => Object.assign(new Error(`entry-change:${code}`), { dwmEntryChangeIssue: code });
 const check = (condition, code) => { if (!condition) throw entryChangeIssue(code); };
@@ -41,6 +41,7 @@ export function entryUndoState(save) {
     if (!undo) return summaryUndoState(save);
     const path = undo.storyKeys ?? [];
     const canUndo = path.every((key,index) => save.storyKeys[index] === key)
+        && (undo.fields??[]).every(f=>JSON.stringify(f.kind==='summary'?scopeSummary(save.data,f.scopeId):scopeInventory(save.data,f.scopeId))===JSON.stringify(f.after))
         && Object.entries(undo.after).every(([id, entry]) => JSON.stringify(save.data.entries[id] ?? null) === JSON.stringify(entry));
     return { id: undo.id, kind: undo.kind, titles: clone(undo.titles), canUndo, saveId: save.id, revision: save.revision, ...(undo.automatic?{automatic:true}:{}) };
 }
@@ -58,6 +59,10 @@ export function applyEntryChange(save, action, sourceKeys) {
         }
         for (const [id, item] of Object.entries(undo.removedBefore)) {
             if (item) ledger.removed[id] = item; else delete ledger.removed[id];
+        }
+        for(const f of undo.fields??[]){
+            if(f.scopeId===GLOBAL_SCOPE)next.data[f.kind]=clone(f.before);
+            else (next.data[f.kind==='summary'?'scopeSummaries':'scopeInventories']??={})[f.scopeId]=clone(f.before);
         }
         delete ledger.undo;
         delete ledger.automaticUndo;

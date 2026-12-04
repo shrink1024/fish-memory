@@ -8,7 +8,32 @@ export function elapsedLabel(startedAt, now = Date.now()) {
     return seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
 }
 
-const ACTIVITY_LABELS = { 'entry-change:merge': '正在生成合并方案', 'entry-change:condense': '正在生成精简方案', 'entry-change:save': '正在保存修改' };
+// Activity labels the backend emits as keys or short names. 换书迁移 / 对照新旧世界书 are the D10 follow-up labels.
+const ACTIVITY_LABELS = { 'entry-change:merge': '正在生成合并方案', 'entry-change:condense': '正在生成精简方案', 'entry-change:save': '正在保存修改', 'memory-dialog': '正在处理对话修改',
+    migration: '正在迁移到新世界书', 换书迁移: '正在迁移到新世界书', 对照新旧世界书: '正在对照新旧世界书' };
+
+// D10: view().progress = {stage:'migration', phase, done, total}. The phase keys and their units follow the backend.
+export const MIGRATION_PHASES = [['prepare', '读取并核对新世界书', ''], ['classify', '分类新增或有改动的条目', '批'], ['merge', '合并剧情修改与新原文', '条'],
+    ['verify', '保存前再次核对', ''], ['save', '保存迁移结果', '']];
+/** {index (1-based), total, name, count} for a migration progress, or null for another stage or an unknown phase. */
+export function migrationStep(progress) {
+    if (progress?.stage !== 'migration') return null;
+    const at = MIGRATION_PHASES.findIndex(([key]) => key === progress.phase);
+    if (at < 0) return null;
+    const [, label, unit] = MIGRATION_PHASES[at], done = Number(progress.done), total = Number(progress.total);
+    // classify reports 0/0 when every changed entry was settled without a model call.
+    const none = progress.phase === 'classify' && total === 0, name = none ? '没有需要分类的条目' : label;
+    const count = unit && Number.isFinite(done) && total > 0 ? `${Math.max(0, Math.min(done, total))} / ${total} ${unit}` : '';
+    const fraction = Number.isFinite(done) && total > 0 ? Math.max(0, Math.min(1, done / total)) : 0;
+    return { index: at + 1, total: MIGRATION_PHASES.length, name, count, progress: Math.max(0.02, (at + fraction) / MIGRATION_PHASES.length) };
+}
+const stepName = step => `${step.name}${step.count ? ` ${step.count}` : ''}`;
+/** “正在迁移到新世界书 · 第 2 步，共 5 步 · 分类新增或有改动的条目 3 / 7 批”. */
+export function migrationProgressText(progress) {
+    const step = migrationStep(progress);
+    if (!step) return '正在迁移到新世界书';
+    return `正在迁移到新世界书 · 第 ${step.index} 步，共 ${step.total} 步 · ${stepName(step)}`;
+}
 
 export function createActivityIndicator(doc, { onStop, onRecover, now = Date.now, timers = doc.defaultView ?? globalThis } = {}) {
     const make = (tag, className) => { const node = doc.createElement(tag); node.className = className; return node; };
@@ -25,16 +50,20 @@ export function createActivityIndicator(doc, { onStop, onRecover, now = Date.now
     const dismiss = make('button', 'dwm-activity-dismiss'); dismiss.type = 'button'; dismiss.textContent = '收起';
     dismiss.setAttribute('aria-label', '收起鱼忆运行提示');
     line.append(label, clock); copy.append(line, hint, bar); element.append(mark, copy, action, recover, dismiss);
-    let activity = null, progress = null, previous = null, context, notice = '', actionError = '', timer = null, stopping = null, destroyed = false, finishTimer = null, recovery = false, recoveryKind = 'maintain', dismissedInitialization = '';
+    let migrating = null, activity = null, progress = null, previous = null, context, notice = '', actionError = '', timer = null, stopping = null, destroyed = false, finishTimer = null, recovery = false, recoveryKind = 'maintain', dismissedInitialization = '';
     const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
     const tick = () => set(clock, activity ? elapsedLabel(activity.startedAt, now()) : '');
     function paint() {
         if (destroyed) return;
         element.hidden = !activity && !notice;
         element.dataset.phase = activity ? activity.phase : 'finished';
-        set(label, activity ? `鱼忆 · ${ACTIVITY_LABELS[activity.label] ?? activity.label}` : `鱼忆 · ${notice}`);
-        set(hint, actionError || activity?.hint || ''); hint.hidden = !actionError && !activity?.hint;
+        // The narrow strip keeps the step in the title and the stage name on the hint line.
+        const step = migrating ? migrationStep(migrating) : null;
+        set(label, activity ? `鱼忆 · ${step ? `正在迁移到新世界书 · 第 ${step.index} 步，共 ${step.total} 步` : ACTIVITY_LABELS[activity.label] ?? activity.label}` : `鱼忆 · ${notice}`);
+        const hintText = actionError || [step && `${stepName(step)}。`, activity?.hint].filter(Boolean).join('');
+        set(hint, hintText); hint.hidden = !hintText;
         bar.hidden = progress === null;
+        bar.setAttribute('aria-label', activity?.kind === 'migration' ? '迁移进度' : '建立记忆进度');
         if (progress !== null) { const percent = String(Math.round(progress * 100)); bar.setAttribute('aria-valuenow', percent); fill.style.width = `${percent}%`; }
         action.hidden = !activity;
         action.disabled = !activity?.cancellable || stopping === activity?.id || activity?.phase === 'cancelling';
@@ -66,8 +95,9 @@ export function createActivityIndicator(doc, { onStop, onRecover, now = Date.now
             if (context !== nextContext) { previous = null; notice = ''; dismissedInitialization = ''; context = nextContext; if (finishTimer !== null) timers.clearTimeout?.(finishTimer); finishTimer = null; }
             if (activity?.id !== view.activity?.id) actionError = '';
             activity = view.activity ?? null;
+            migrating = activity?.kind === 'migration' && migrationStep(view.progress) ? view.progress : null;
             // Same whole-scan measure as 超级懒人模式, from the real batch counts.
-            progress = activity?.kind === 'initialize' ? scanProgress(view.lazy?.status) : null;
+            progress = activity?.kind === 'initialize' ? scanProgress(view.lazy?.status) : migrating ? migrationStep(migrating).progress : null;
             if (activity) { previous = activity; notice = ''; if (finishTimer !== null) timers.clearTimeout?.(finishTimer); finishTimer = null; }
             else if (previous) {
                 notice = view.status || (view.error ? '本次处理未完成，已有资料保留' : '本次处理已结束');

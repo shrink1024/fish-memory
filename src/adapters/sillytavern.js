@@ -1,3 +1,4 @@
+import {createHostConnections} from './host-connections.js';
 import { isDatabaseExport, passesSourceSwitch } from '../core/source-book.js';
 import { trackRerollIntent } from './reroll-intent.js';
 import { createPromptRegex } from './prompt-regex.js';
@@ -120,6 +121,20 @@ export async function createSillyTavernHost(deps = {}) {
         if (!value) throw new Error('SillyTavern context unavailable');
         return value;
     };
+    const profileService=deps.hostProfileService ?? (!deps.script ? (await import('/scripts/extensions/shared.js').catch(()=>null))?.ConnectionManagerRequestService : null);
+    const profileOpenAI=deps.openai ?? (!deps.script && profileService ? await import('/scripts/openai.js').catch(()=>null) : null);
+    const hostConnections=createHostConnections({service:profileService,context:ctx,script,fetchImpl:(...args)=>(deps.fetch??globalThis.fetch)(...args),
+        proxies:()=>profileOpenAI?.proxies??[],
+        profileHeaders:({preset,endpoint})=>{
+            const settings=preset && ctx().getPresetManager?.('openai')?.getCompletionPresetByName?.(preset);
+            if(!settings?.custom_include_headers)return '';
+            let sameOrigin=true;
+            if(settings.custom_url){try{sameOrigin=new URL(settings.custom_url).origin===endpoint?.origin;}catch{sameOrigin=false;}}
+            if(!sameOrigin){
+                throw Object.assign(new Error('host-profile:header-origin-changed'),{kind:'host-profile',reason:'header-origin-changed'});
+            }
+            return settings.custom_include_headers;
+        }});
     let regexEngine = deps.regex;
     if (!regexEngine && !deps.script) {
         try { regexEngine = await import('/scripts/extensions/regex/engine.js'); } catch { /* Snapshot records the unavailable host capability. */ }
@@ -143,7 +158,7 @@ export async function createSillyTavernHost(deps = {}) {
         if (typeof api?.getFeatures !== 'function') return { state: entry || installed ? 'not-loaded' : 'missing' };
         return { state: api.getFeatures()?.enabled ? 'ready' : 'switch-off' };
     }
-    const save = deps.save ?? (async expectedRevision => {
+    const save = deps.save ?? (async (expectedRevision, previousMemory) => {
         const live = ctx();
         const savingChatId = currentIdentity(live);
         const expectedMemory = JSON.stringify(live.chatMetadata?.[META_KEY]);
@@ -167,6 +182,10 @@ export async function createSillyTavernHost(deps = {}) {
         const header = Array.isArray(existing) && existing[0] && typeof existing[0] === 'object' ? existing[0] : {};
         if (expectedRevision !== undefined && (header.chat_metadata?.[META_KEY]?.revision ?? 0) !== expectedRevision) {
             throw new Error('Remote chat memory revision changed');
+        }
+        const remoteMemory=header.chat_metadata?.[META_KEY];
+        if(expectedRevision!==undefined && (previousMemory?.id!==remoteMemory?.id || previousMemory?.chatId!==remoteMemory?.chatId)){
+            throw Object.assign(new Error('聊天文件中的记忆已变化，请重新载入后核对'),{dwmStorageReason:'chat-header-mismatch'});
         }
         if (currentIdentity(ctx()) !== savingChatId) throw new Error('存档已经切换');
         const readLive = () => {
@@ -577,11 +596,87 @@ export async function createSillyTavernHost(deps = {}) {
         return true;
     }
 
+    let chatRead = null, failedChatRead = null, selectionChanging = null;
+    function finishChatRead(ok = true) {
+        chatRead?.resolve(ok);
+        chatRead = null;
+    }
+    function observeChatRead(file, avatar) {
+        const live=ctx(), character=live.characters?.[live.characterId ?? live.this_chid];
+        if(!selectionChanging || !file || !avatar || file!==(live.chatId ?? live.getCurrentChatId?.()) || avatar!==character?.avatar
+            || live.groupId || live.selected_group)return;
+        const chatId=currentIdentity(live);
+        if(failedChatRead!==chatId && (live.chat?.length || live.chatMetadata?.integrity || live.chatMetadata?.[META_KEY]))return;
+        if(chatRead?.chatId===chatId)return;
+        failedChatRead=null;
+        finishChatRead();
+        let resolve;
+        const ready=new Promise(done=>{resolve=done;});
+        const read={chatId,ready,resolve};
+        chatRead=read;
+        selectionChanging(chatId);
+        return ()=>{
+            if(chatRead!==read)return;
+            failedChatRead=chatId;
+            finishChatRead(false);
+        };
+    }
+    function waitForChatRead(chatId) {
+        if(failedChatRead===chatId)return Promise.resolve(false);
+        if(chatRead?.chatId!==chatId)return;
+        const live=ctx();
+        // The host may already have hydrated the header before binding our event listeners.
+        if(live.chatMetadata?.integrity || live.chatMetadata?.[META_KEY] || live.chat?.length)return;
+        return chatRead.ready;
+    }
+    function releaseSelectedRead(file) {
+        if(!file || file===(ctx().chatId??ctx().getCurrentChatId?.()))finishChatRead();
+    }
+    async function verifyInheritedMemory(chatId, stored) {
+        // Native branches legitimately start with their parent's memory. A late native
+        // response can have precisely the same shape, including an equal revision.
+        const live=ctx(), character=live.characters?.[live.characterId ?? live.this_chid];
+        const headers=live.getRequestHeaders?.() ?? script.getRequestHeaders?.();
+        const mismatch=()=>Object.assign(new Error('当前聊天与文件中的记忆不一致，请重新载入聊天后核对'),{dwmStorage:true,dwmStorageReason:'chat-header-mismatch'});
+        const request=deps.fetch ?? (deps.script ? null : globalThis.fetch);
+        if(!headers || !request || !character?.avatar || currentIdentity(live)!==chatId)throw mismatch();
+        const response=await request('/api/chats/get',{method:'POST',headers,cache:'no-cache',
+            body:JSON.stringify({ch_name:character.name,avatar_url:character.avatar,file_name:live.chatId??live.getCurrentChatId?.()})});
+        if(!response?.ok)throw mismatch();
+        const rows=await response.json(), current=ctx();
+        if(currentIdentity(current)!==chatId || confirmedMemory(current)!==stored)throw mismatch();
+        const header=rows?.[0]?.chat_metadata;
+        const equal=persistence?.equal??((a,b)=>JSON.stringify(a)===JSON.stringify(b));
+        if(!Array.isArray(rows) || !equal(header?.[META_KEY],stored) || header.integrity!==current.chatMetadata.integrity
+            || rows.length!==current.chat.length+1 || !current.chat.every((message,i)=>{
+                const disk=rows[i+1];
+                return disk && message.mes===disk.mes && message.name===disk.name
+                    && Boolean(message.is_user)===Boolean(disk.is_user) && Boolean(message.is_system)===Boolean(disk.is_system)
+                    && (message.swipe_id??0)===(disk.swipe_id??0)
+                    && (!disk.extra?.dwmKey || messageKey(disk,i,true)===messageKey(message,i,true));
+            }))throw mismatch();
+    }
+    let writingMemory = null;
+    function confirmedMemory(live) {
+        const current = live.chatMetadata?.[META_KEY];
+        return writingMemory && writingMemory.chatId===currentIdentity(live) && current===writingMemory.submitted
+            ? writingMemory.previous : current;
+    }
     const storage = {
         acceptsEncodedSave: true,
+        loadStamp() {
+            const live=ctx(), meta=live.chatMetadata, memory=confirmedMemory(live);
+            return JSON.stringify([meta?.integrity,memory?.chatId,memory?.id,memory?.revision]);
+        },
+        matchesRevision(state) {
+            const mem=confirmedMemory(ctx());
+            return mem ? mem.revision===state.revision && (mem.id===state.id || mem.id===state.parentId)
+                : state.revision===0 && !state.initialized;
+        },
         async read(chatId) {
             if (currentIdentity(ctx()) !== chatId) throw new Error('存档已经切换');
-            const stored = ctx().chatMetadata?.[META_KEY] ?? null;
+            const stored = confirmedMemory(ctx()) ?? null;
+            if(stored?.chatId && stored.chatId!==chatId)await verifyInheritedMemory(chatId,stored);
             if (stored?.schema === 2) {
                 // Saves persisted as schema 2 come from alpha.4 or earlier, which
                 // sent every processed message to maintenance unfiltered: their
@@ -592,7 +687,7 @@ export async function createSillyTavernHost(deps = {}) {
             }
             return stored?.schema === 3 ? decodeSave(stored) : copy(stored);
         },
-        async write(chatId, value, expectedRevision) {
+        async write(chatId, value, expectedRevision, parentId) {
             return enqueueSave(async () => {
                 const live = ctx();
                 if (currentIdentity(live) !== chatId) throw new Error('存档已经切换');
@@ -601,10 +696,14 @@ export async function createSillyTavernHost(deps = {}) {
                 const previous = copy(metadata[META_KEY]);
                 const actualRevision = previous?.revision ?? 0;
                 if (actualRevision !== expectedRevision) throw new Error('存档版本已经变化');
+                if((value?.chatId && value.chatId!==chatId) || (previous?.id && value?.id && value.id!==previous.id && (previous.chatId===chatId || (value.parentId??parentId)!==previous.id))){
+                    throw Object.assign(new Error('存档身份已经变化，请重新载入后核对'),{dwmStorageReason:'chat-header-mismatch'});
+                }
                 const written = value?.schema === 2 ? encodeSave(value) : copy(value);
+                writingMemory={chatId,previous,submitted:written};
                 metadata[META_KEY] = written;
                 try {
-                    await save(expectedRevision);
+                    await save(expectedRevision,previous);
                     if (currentIdentity(ctx()) !== chatId) throw new Error('保存期间存档已经切换');
                 } catch (error) {
                     // Do not roll back over another writer's replacement.
@@ -613,7 +712,7 @@ export async function createSillyTavernHost(deps = {}) {
                         else metadata[META_KEY] = previous;
                     }
                     throw error;
-                }
+                } finally { writingMemory=null; }
             });
         },
     };
@@ -746,6 +845,10 @@ export async function createSillyTavernHost(deps = {}) {
         return enqueueSave(async () => {
             if (currentIdentity(ctx()) !== target) throw new Error('存档已经切换');
             const live = ctx(), chatId = currentIdentity(live), changes = [];
+            const memory=live.chatMetadata?.[META_KEY];
+            if(memory?.chatId && memory.chatId!==chatId && live.chat?.some(m=>m.extra?.dwmHidden?.owner===OWNER || m.swipe_info?.some(s=>s?.extra?.dwmHidden?.owner===OWNER))){
+                await verifyInheritedMemory(chatId,memory);
+            }
             for (const message of live.chat ?? []) {
                 if (message.extra?.dwmHidden?.owner === OWNER) {
                     changes.push({ object: message, isSystem: message.is_system, extra: copy(message.extra) });
@@ -860,6 +963,8 @@ export async function createSillyTavernHost(deps = {}) {
         disposers = [];
         const source = deps.eventSource ?? ctx().eventSource ?? script.eventSource;
         const types = deps.eventTypes ?? ctx().eventTypes ?? script.event_types;
+        selectionChanging = chatId=>controller.chatSelectionChanging?.(chatId);
+        disposers.push(()=>{selectionChanging=null;failedChatRead=null;finishChatRead();});
         let active = true, currentRun = null, pendingStart = null;
         let lockedRun = null;
         excludedByPlayer = id => controller.databaseExportsExcluded?.(id) === true;
@@ -1026,6 +1131,7 @@ export async function createSillyTavernHost(deps = {}) {
             const originalEmit = source.emit;
             const guardedEmit = async function (event, ...args) {
                 if (!active) return originalEmit.call(this, event, ...args);
+                if(event===types.CHAT_CHANGED)releaseSelectedRead(args[0]);
                 if (event === types.GENERATION_STARTED) beginRun(...args);
                 if (event === types.GENERATION_STOPPED) stopRun(...args);
                 // Input is already in chat here. Disarm before awaited card
@@ -1147,11 +1253,15 @@ export async function createSillyTavernHost(deps = {}) {
             messageTimers.add(timer);
         });
         listen(types.MESSAGE_SENT, consumeInput);
-        listen(types.CHAT_CHANGED, async () => {
+        listen(types.CHAT_CHANGED, async file => {
+            releaseSelectedRead(file);
             rerollIntent.clear();
             cancelRun(); cancelMessageTimers(); clearPlan(); generationType = null; eligibilityWarned.clear();
             await controller.chatChanged?.(); checkReadiness();
         });
+        for (const type of [types.CONNECTION_PROFILE_CREATED,types.CONNECTION_PROFILE_UPDATED,types.CONNECTION_PROFILE_DELETED].filter(Boolean)){
+            listen(type,()=>controller.refreshHostConnections?.());
+        }
         // Readiness events only: no polling, retry loop, prompt-generation hook or
         // automatic rescan of an already attempted or inherited save.
         for (const type of new Set([types.APP_READY, types.CHAT_CREATED, types.ONLINE_STATUS_CHANGED,
@@ -1233,7 +1343,7 @@ export async function createSillyTavernHost(deps = {}) {
         return result;
     }
 
-    return { worldbookExportMarker: rows => exportMarkers.get(rows), selectionContextSignature, previewWindowPreserved, initializationSnapshot: () => snapshot(false,{history:true}), statusSnapshot: () => snapshot(true,{project:false}), listWorldbooks, promptRegexSignature: promptRegex.signature, supplementaryBooks, readSupplementaryBook, snapshot, generationSnapshot, pendingReplacement, previewSnapshot: () => snapshot(true), previewEligible: entry => eligible(entry, { silent: true, type: 'normal' }), loadWorldbook, worldbookStatus, checkWorldbook, eligible, storage, setPlan, clearPlan, applyWorldInfoEntries, applyWindow, restoreLegacyWindow, filterOutgoingHistory, bindController, rawGenerate, stopGeneration, auxiliaryReadiness,
+    return { observeChatRead, waitForChatRead, hostConnections, worldbookExportMarker: rows => exportMarkers.get(rows), selectionContextSignature, previewWindowPreserved, initializationSnapshot: () => snapshot(false,{history:true}), statusSnapshot: () => snapshot(true,{project:false}), listWorldbooks, promptRegexSignature: promptRegex.signature, supplementaryBooks, readSupplementaryBook, snapshot, generationSnapshot, pendingReplacement, previewSnapshot: () => snapshot(true), previewEligible: entry => eligible(entry, { silent: true, type: 'normal' }), loadWorldbook, worldbookStatus, checkWorldbook, eligible, storage, setPlan, clearPlan, applyWorldInfoEntries, applyWindow, restoreLegacyWindow, filterOutgoingHistory, bindController, rawGenerate, stopGeneration, auxiliaryReadiness,
         readMvu: settings => readMvuProjection({ context: ctx, settings, globals: deps.globals ?? globalThis }),
         getWarnings: () => copy(warnings), windowStatus: () => outgoingChatId === currentIdentity(ctx()) ? copy(outgoingWindow) : unmeasuredWindow() };
 }

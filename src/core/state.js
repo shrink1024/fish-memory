@@ -237,11 +237,29 @@ export function validateSave(save) {
             normalizeScopeId(item.scopeId);
         }
         for(const undo of [ledger.undo,ledger.automaticUndo].filter(Boolean)){
-            invariant(typeof undo.id==='string' && ['delete','merge','condense'].includes(undo.kind)
+            invariant(typeof undo.id==='string' && ['delete','merge','condense','dialog'].includes(undo.kind)
                 && Array.isArray(undo.titles) && Array.isArray(undo.storyKeys) && undo.before && undo.after && undo.removedBefore,'entry-change:undo');
-            for(const entry of [...Object.values(undo.before),...Object.values(undo.after)])if(entry!==null){createEntry(entry);invariant(!entry.source||undo.automatic===true&&undo.kind==='merge','entry-change:source');}
-            for(const [id,before] of Object.entries(undo.before))if(before?.source)invariant(JSON.stringify(before.source)===JSON.stringify(undo.after[id]?.source),'entry-change:source');
-            for(const [id,before] of Object.entries(undo.before))if(before?.source)invariant(before.segments.every((segment,i)=>JSON.stringify(segment)===JSON.stringify(undo.after[id]?.segments?.[i])),'entry-change:source');
+            for(const entry of [...Object.values(undo.before),...Object.values(undo.after)])if(entry!==null){createEntry(entry);invariant(!entry.source||undo.kind==='dialog'||undo.automatic===true&&undo.kind==='merge','entry-change:source');}
+            for(const id of new Set([...Object.keys(undo.before),...Object.keys(undo.after)])){
+                const before=undo.before[id],after=undo.after[id];
+                if(!before?.source && !after?.source)continue;
+                invariant(before?.source && after?.source && before.id===id && after.id===id && JSON.stringify(before.source)===JSON.stringify(after.source),'entry-change:source');
+                if(undo.kind==='dialog'){
+                    // Dialog edits may replace writable text in place. They cannot create,
+                    // remove or unlock source segments, or change protected text.
+                    invariant(before.segments.length===after.segments.length && before.segments.every((segment,i)=>{
+                        const next=after.segments[i];
+                        return segment.id===next.id && segment.writable===next.writable && (segment.writable || segment.text===next.text);
+                    }), 'entry-change:source');
+                }else{
+                    invariant(before.segments.every((segment,i)=>JSON.stringify(segment)===JSON.stringify(after.segments[i])),'entry-change:source');
+                }
+            }
+            if(undo.fields!==undefined){
+                invariant(undo.kind==='dialog'&&Array.isArray(undo.fields),'dialog:undo');
+                for(const f of undo.fields){normalizeScopeId(f.scopeId);invariant(['summary','inventory'].includes(f.kind),'dialog:undo');
+                    for(const value of [f.before,f.after]){if(f.kind==='summary')plainText(value,'summary');else normalizeInventoryItems(value);}}
+            }
             if(undo===ledger.automaticUndo)invariant(undo.automatic===true&&undo.kind==='merge'&&typeof undo.commitId==='string','entry-change:undo');
         }
     }

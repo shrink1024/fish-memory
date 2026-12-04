@@ -1,3 +1,4 @@
+import { applyDialogChanges } from './memory-dialog.js';
 import { setScopeSummary, removedSummaryClauses, summaryEditPolicy, summaryUndoState } from './summary-edits.js';
 import { rememberEncodedSize } from './storage-codec.js';
 import { applyEntryChange, activeRemovals, enforceRemovals } from './entry-changes.js';
@@ -266,7 +267,7 @@ export class MemoryStore {
         catch { return null; }
     }
     async #write(chatId, submitted, revision) {
-        try { await this.storage.write(chatId, submitted, revision); }
+        try { await this.storage.write(chatId, submitted, revision, this.state.parentId); }
         catch (error) {
             // The same HTTP/TypeError shapes can come from model calls or
             // chat persistence. Tag at the actual write boundary, not by text.
@@ -306,6 +307,15 @@ export class MemoryStore {
             for (const [id, entry] of Object.entries(baseEntries)) { invariant(next.data.entries[id], '复原基线缺少对应资料'); next.base.entries[id] = createEntry(entry); }
             next.processed = []; next.rememberedKeys = []; next.storyKeys = []; next.journal = []; next.audit = []; next.inventoryDisabledAt = null; next.initialized = true;
             const saved=await this.#persist(next);this.lastRollback=null;return saved;
+        });
+    }
+    async migrateBook(draft, previous, check) {
+        return this.#queue.run(async()=>{
+            check();
+            invariant(this.state===previous && draft.chatId===previous.chatId && draft.id===previous.id
+                && draft.bookName!==previous.bookName && draft.revision===previous.revision,'migration:stale');
+            draft.audit=draft.audit.slice(-this.auditLimit);
+            await this.#persist(draft);
         });
     }
     async adoptExport({ next, encoded }, previous, assertCurrent) {
@@ -651,14 +661,38 @@ export class MemoryStore {
             return this.#persist(next);
         });
     }
+    async commitDialog(changes, {snapshot,keys,rules,ruleIdentity,proposalId,check}) {
+        return this.#queue.run(async () => {
+            check();
+            invariant(this.state === snapshot && this.state.initialized && isPrefix(this.state.storyKeys,keys),'dialog:stale');
+            const next=applyDialogChanges(this.state,changes,rules), slot=next.entryChanges.undo;
+            slot.storyKeys=clone(keys);slot.rules=ruleIdentity;slot.proposalId=proposalId;
+            const at=new Date().toISOString(),patch=diffData(this.state.data,next.data);
+            next.journal.push({id:uid('commit'),...anchor(keys),reason:'manual',patch,inventoryDisabledAt:next.inventoryDisabledAt,dialogEdit:true,
+                dialogReceipt:{proposalId,undoId:slot.id,state:'saved',count:changes.length,at}});
+            for(const row of auditChanges(this.state.data,next.data,'dialog',at))next.audit.push(row);
+            for(const f of slot.fields)next.audit.push({id:uid('audit'),at,reason:'dialog',kind:f.kind,scopeId:f.scopeId,
+                entryId:'$'+f.kind,before:limitText(typeof f.before==='string'?f.before:JSON.stringify(f.before)),after:limitText(typeof f.after==='string'?f.after:JSON.stringify(f.after)),evidence:[]});
+            next.audit=next.audit.slice(-this.auditLimit);next.storyKeys=clone(keys);
+            await this.#persist(next);return slot.id;
+        });
+    }
     async changeEntries(action, sourceKeys = this.state.storyKeys) {
         return this.#queue.run(async () => {
             invariant(this.state?.initialized, 'entry-change:uninitialized');
+            const priorUndo=this.state.entryChanges?.undo;
+            const dialogReceipt=action.type==='entry-change-undo' && priorUndo?.kind==='dialog' && priorUndo.proposalId
+                ? {proposalId:priorUndo.proposalId,undoId:priorUndo.id,state:'undone',at:new Date().toISOString(),
+                    count:this.state.journal.findLast(c=>c.dialogReceipt?.undoId===priorUndo.id)?.dialogReceipt.count??0} : null;
             const { next, kind, sourceIds, undoMergeId } = applyEntryChange(this.state, action, sourceKeys);
             const patch = diffData(this.state.data, next.data);
             next.journal.push({ id: uid('commit'), ...anchor(sourceKeys), patch, reason: 'manual',
-                inventoryDisabledAt: next.inventoryDisabledAt, entryChange: { kind, sourceIds, ...(undoMergeId?{undoMergeId}:{}) } });
-            next.audit.push(...auditChanges(this.state.data,next.data,`entry-${kind}`,new Date().toISOString()));
+                inventoryDisabledAt: next.inventoryDisabledAt, ...(dialogReceipt?{dialogReceipt}:{}), entryChange: { kind, sourceIds, ...(undoMergeId?{undoMergeId}:{}) } });
+            const at=new Date().toISOString();
+            for(const row of auditChanges(this.state.data,next.data,`entry-${kind}`,at))next.audit.push(row);
+            if(dialogReceipt)for(const f of priorUndo.fields??[])next.audit.push({id:uid('audit'),at,reason:'dialog-undo',kind:f.kind,
+                scopeId:f.scopeId,entryId:'$'+f.kind,before:limitText(typeof f.after==='string'?f.after:JSON.stringify(f.after)),
+                after:limitText(typeof f.before==='string'?f.before:JSON.stringify(f.before)),evidence:[]});
             next.audit=next.audit.slice(-this.auditLimit);
             if(sourceKeys.length>next.storyKeys.length)next.storyKeys=clone(sourceKeys);
             if(undoMergeId){

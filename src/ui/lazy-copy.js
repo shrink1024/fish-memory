@@ -16,16 +16,42 @@ export const lazyClock = clock;
 const at = value => { const date = new Date(value); return !value || Number.isNaN(date.valueOf()) ? '' : hhmm(date); };
 const updated = (value, now) => { const when = clock(value, now); return when ? `${when} 更新` : ''; };
 
+// Display names for SillyTavern's chat-completion sources; an unknown source shows its own key.
+const HOST_PROVIDERS = { custom: '自定义（OpenAI 兼容）', openai: 'OpenAI', claude: 'Anthropic Claude', makersuite: 'Google AI Studio', openrouter: 'OpenRouter',
+    mistralai: 'Mistral AI', deepseek: 'DeepSeek', cohere: 'Cohere', perplexity: 'Perplexity', groq: 'Groq', ai21: 'AI21', chutes: 'Chutes', electronhub: 'Electron Hub',
+    nanogpt: 'NanoGPT', xai: 'xAI', aimlapi: 'AI/ML API', moonshot: 'Moonshot AI', fireworks: 'Fireworks AI', cometapi: 'CometAPI', zai: 'Z.AI',
+    pollinations: 'Pollinations', workers_ai: 'Cloudflare Workers AI', siliconflow: 'SiliconFlow', minimax: 'MiniMax' };
+export const hostProvider = source => HOST_PROVIDERS[source] ?? source ?? '';
+/** The address a host profile shows: the backend's safe display address, else the bare host. */
+export const hostAddress = row => row?.address || row?.destinationHost || '';
+const HOST_FIELDS = [['name', '名称'], ['provider', '服务商'], ['model', '模型'], ['address', '地址']];
+/**
+ * D42 `comparison` ({before, after, changedFields}) → [{label, before, after}] for the fields that differ.
+ * null when either side is unknown; [] when only settings that are never shown (key, proxy, headers) changed.
+ */
+export function hostChanges(comparison) {
+    const { before, after } = comparison ?? {};
+    if (!before || !after) return null;
+    const fields = new Set(comparison.changedFields ?? []);
+    if (fields.has('destinationHost')) fields.add('address');
+    const value = (row, key) => (key === 'provider' ? hostProvider(row.provider) : key === 'address' ? hostAddress(row) : row[key]) || '未提供';
+    return HOST_FIELDS.filter(([key]) => fields.has(key)).map(([key, label]) => ({ label, before: value(before, key), after: value(after, key) }));
+}
+export const hostChangeText = changes => changes.map(c => `${c.label}由 ${c.before} 改为 ${c.after}`).join('；');
+export const HOST_HIDDEN_CHANGE = '名称、服务商、模型和地址均未变化，其余设置（例如密钥或反向代理）已有修改。';
+
 /** Attention card copy; `context` carries what the card cannot read from `attention` itself. */
-export function lazyAttention(attention, { connectionMode = 'raw', capacityPercent = null } = {}) {
+export function lazyAttention(attention, { connectionMode = 'raw', capacityPercent = null, migration = false, hostIssue = () => '' } = {}) {
     if (!attention) return null;
+    if (attention.reason === 'host-profile') return hostAttention(attention, hostIssue);
     const time = at(attention.at), tries = Number(attention.attempts) || 0, range = attention.floors ? floors(attention.floors.from, attention.floors.to) : '';
-    const tavern = connectionMode !== 'compatible', error = attention.error ? `（${attention.error}）` : '';
+    const tavern = connectionMode !== 'compatible', saved = connectionMode === 'host-profile', error = attention.error ? `（${attention.error}）` : '';
     if (attention.reason === 'connection') return { sub: '无法连接模型', body: [
-        `当前使用${tavern ? '酒馆的连接' : '单独设置的辅助模型'}。${tries ? `已自动重试 ${tries} 次，均未成功；` : ''}最近一次失败于 ${time}${error}。`,
+        `当前使用${saved ? '酒馆里保存的连接' : tavern ? '酒馆的连接' : '单独设置的辅助模型'}。${tries ? `已自动重试 ${tries} 次，均未成功；` : ''}最近一次失败于 ${time}${error}。`,
         '剧情不受影响，期间按原世界书发送。连接恢复后，请点击“立即重试”补记这部分剧情。'],
     actions: ['retry', 'export'], retryLabel: '立即重试',
-    fine: tavern ? '若酒馆本身也无法发送消息，请先检查酒馆的连接设置。' : '可切换到高级模式，在“设置 → 辅助模型”中检查该连接。' };
+    fine: saved ? '可切换到高级模式，在“设置 → 辅助模型”中查看所选的酒馆连接；连接本身需在酒馆的连接管理中修改。'
+        : tavern ? '若酒馆本身也无法发送消息，请先检查酒馆的连接设置。' : '可切换到高级模式，在“设置 → 辅助模型”中检查该连接。' };
     if (attention.reason === 'output') return { sub: '模型返回内容不完整', body: [
         `${tries ? `已自动重试 ${tries} 次，` : ''}模型返回的内容不完整或格式不符，这部分剧情尚未记入记忆。`,
         '剧情不受影响，期间按原世界书发送。可点击“重试”；如仍失败，请导出本次问题反馈给作者，或更换辅助模型。'],
@@ -48,7 +74,11 @@ export function lazyAttention(attention, { connectionMode = 'raw', capacityPerce
     fine: '同一聊天在多个页面或设备上同时打开时，也可能导致保存失败。' };
     if (attention.reason === 'source-rebound') {
         const current = attention.currentBook ? `《${attention.currentBook}》` : '另一本世界书', previous = attention.previousBook ? `《${attention.previousBook}》` : '原来的世界书';
-        return { sub: '主世界书已更换', title: '需要处理', body: [
+        // 换书迁移 (1.2.0) lives in 高级模式: the card only explains where to go.
+        return migration ? { sub: '主世界书已更换', title: '需要处理', body: [
+            `角色卡现在绑定的是${current}，当前记忆建立在${previous}上。同步之前，鱼忆暂停整理和挑选资料，按原世界书发送，旧记忆保留。`,
+            '请切换到高级模式，点“资料”页顶部提示中的“对照新旧世界书”，确认后只同步有变化的条目，已有的剧情记忆保留。也可以先在酒馆导出本聊天的 JSONL 备份，再整本重新扫描。'],
+        actions: ['to-manual'] } : { sub: '主世界书已更换', title: '需要处理', body: [
             `角色卡现在绑定的是${current}，当前记忆建立在${previous}上。重新扫描之前，鱼忆暂停整理和挑选资料，按原世界书发送，旧记忆保留。`,
             '请先在酒馆导出本聊天的 JSONL 备份，再切换到高级模式，在“设置 → 高级”中点“重新扫描整个存档”。扫描会多次调用模型，成功后替换动态资料，失败时保留旧资料。'],
         actions: ['to-manual'] };
@@ -66,6 +96,32 @@ export function lazyAttention(attention, { connectionMode = 'raw', capacityPerce
         `${task ? `“${task}”` : '一项自动处理'}未能完成${time ? `，失败于 ${time}` : ''}${error}。此类错误不会自动重试，${UNDONE[attention.task] ?? '相关内容尚未处理'}。`,
         '剧情不受影响，期间按原世界书发送。可点击“重试”；如仍失败，请导出本次问题反馈给作者。'],
     actions: ['retry', 'export'], retryLabel: '重试' };
+}
+
+// D42: lazy.connectionIssue = {reason:'host-profile', profileReason, comparison}. Only a changed profile can be confirmed here.
+function hostAttention(attention, hostIssue) {
+    const c = attention.comparison ?? {}, code = attention.profileReason ?? c.reason;
+    const name = c.before?.name || c.after?.name, label = name ? `酒馆连接“${name}”` : '所选的酒馆连接';
+    const paused = '期间按原世界书发送，剧情不受影响。';
+    if (code === 'changed') {
+        const changes = hostChanges(c), now = c.after;
+        const current = now ? `当前设置：服务商 ${hostProvider(now.provider) || '未提供'}，模型 ${now.model || '未提供'}，地址 ${hostAddress(now) || '未提供'}。` : '';
+        return { sub: '酒馆连接的设置已修改', title: '需要处理', body: [
+            `鱼忆所用的${label}已在酒馆中修改${changes?.length ? `：${hostChangeText(changes)}` : ''}。确认之前，自动处理暂停，${paused}`,
+            changes && !changes.length ? HOST_HIDDEN_CHANGE : !changes ? `修改前的设置无法读取。${current}` : '',
+            c.confirmProfileId ? '核对无误后，请点击“确认继续使用”。如需改用其他连接，请切换到高级模式，在“设置 → 辅助模型”中重新选择。'
+                : '请切换到高级模式，在“设置 → 辅助模型”中核对这套连接，或重新选择连接。'],
+        actions: c.confirmProfileId ? ['confirm-host'] : ['to-manual'], confirmLabel: '确认继续使用' };
+    }
+    if (code === 'deleted') return { sub: '酒馆连接已删除', title: '需要处理', body: [
+        `鱼忆所用的${label}已在酒馆中删除，自动处理已暂停，${paused}`,
+        '请切换到高级模式，在“设置 → 辅助模型”中重新选择连接。'],
+    actions: ['to-manual'] };
+    return { sub: '酒馆连接暂时无法使用', title: '需要处理', body: [
+        `鱼忆所用的${label}暂时无法使用，自动处理已暂停，${paused}`,
+        hostIssue(code) || '请在酒馆的连接管理中检查这套连接。',
+        '处理完成后，请切换到高级模式，在“设置 → 辅助模型”中核对连接，或改选其他连接。'],
+    actions: ['to-manual'] };
 }
 
 /** Whole-scan progress (0–1) across classify, strategy and history steps; null outside a scan. */
@@ -163,6 +219,7 @@ const RETRY_BLOCKED = {
     'chat-unavailable': '当前没有可处理的单角色聊天或主世界书，未执行重试。',
     'context-changed': '聊天已切换，本次重试已取消。',
     'source-rebound': '角色绑定的主世界书已更换，请先处理此变化，再重试。',
+    'host-profile': '所选的酒馆连接暂时无法使用，请先按上方提示处理连接，再重试。',
     busy: '其他任务正在进行，请待其完成后再重试。',
     'scope-pending': '本轮剧情的资料范围尚待确认，请待本轮回复完成后再重试。',
     'template-unavailable': '提示词模板未启用，未执行重试。请先在酒馆中启用。',

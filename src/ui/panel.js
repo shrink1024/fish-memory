@@ -3,21 +3,22 @@ import { buildRuleDocument, compileRules, formToScript } from '../rules/index.js
 import { diffText } from './diff.js';
 import { createTraceViewer } from './trace-viewer.js';
 import { createPromptPreview } from './prompt-preview.js';
-import { createActivityIndicator } from './activity.js';
+import { createActivityIndicator, migrationProgressText } from './activity.js';
 import { DEFAULT_SETTINGS, MAINTENANCE_EVERY_MAX, templateHint, entryTier, gatedTier } from '../core/state.js';
-import { lazyAttention, lazyHeadline, lazyRecord, lazyClock, lazyRetryNote } from './lazy-copy.js';
+import { lazyAttention, lazyHeadline, lazyRecord, lazyClock, lazyRetryNote, hostProvider, hostAddress, hostChanges, hostChangeText, HOST_HIDDEN_CHANGE } from './lazy-copy.js';
 
 const TIERS = [['constant', '常驻', '每轮都发送'], ['onDemand', '按需', '发送前由鱼忆判断要不要发'], ['off', '关闭', '不发送，后台也不再更新']];
 const TIER_NAMES = Object.fromEntries(TIERS.map(([id, name]) => [id, name]));
 const TOAST_MS = 4500; // matches the dwm-toast animation in style.css
 const KIND_NAMES = { fact: '设定', rule: '规则', npc: '人物', npc_pool: '路人', event: '事件', inventory: '物品' };
-const TASK_NAMES = { initialize: '扫描世界书', strategy: '统合记忆策略', maintain: '后台整理', select: '发送前选材', compact: '整理事件', preferences: '扫描预设', sourceMerge: '合并原书更新' };
+const TASK_NAMES = { initialize: '扫描世界书', strategy: '统合记忆策略', maintain: '后台整理', select: '发送前选材', compact: '整理事件', preferences: '扫描预设', sourceMerge: '合并原书更新', memoryDialog: '对话修改',
+    migrationClassify: '换书迁移 · 分类条目', migrationMerge: '换书迁移 · 合并剧情' };
 const REASONS = { 'extra-book': '从其他世界书加入', maintenance: '后台整理', compact: '整理记忆', compaction: '整理记忆', 'source-sync': '同步原书', 'inventory-catchup': '补记物品',
     edit: '编辑正文', reset: '复原', classify: '调整保护', promote: '晋升人物', 'promote-from-pool': '从路人建立条目',
     tier: '调整档位', tiers: '批量调整档位', 'tier-reset': '恢复扫描档位', 'import-memory': '导入旧总结',
     'restore-entry': '复原', 'source-held-resolve': '处理原书新版本', 'entry-delete': '删除资料', 'entry-merge': '合并资料', 'entry-condense': '精简资料',
     'entry-undo': '撤销', 'automatic-merge': '整理记忆 · 自动合并', 'rollback-remove': '删楼回退',
-    'summary-edit': '修改故事脉络', 'summary-edit-undo': '撤销脉络修改',
+    'summary-edit': '修改故事脉络', 'summary-edit-undo': '撤销脉络修改', dialog: '对话修改',
     'database-exports-excluded': '排除数据库插件条目', 'database-exports-restored': '恢复数据库插件条目' };
 // Rejected records keep the old text; they explain why one change was not applied.
 const REJECTED = { 'patch-not-found': '要修改的原句在正文中找不到', 'patch-ambiguous': '要修改的原句在正文中出现了多次，无法确定位置',
@@ -51,7 +52,7 @@ const ISSUES = {
 // 辅助请求失败的原因（D31 提供 kind，HTTP 状态码沿用 errorInfo.status）。说明放在原始报错之前，帮助玩家判断该换模型、换接口还是稍后重试。
 const AUX_FAILURES = {
     refused: '辅助模型拒绝处理本批内容，结果未采用。重试通常仍会被拒绝，可更换辅助模型后重试。',
-    unreachable: '浏览器无法连接辅助接口地址，请求未能发出。请检查地址是否完整正确；部分接口不允许浏览器直接访问，可改用“沿用酒馆连接”。',
+    unreachable: '浏览器无法连接辅助接口地址，请求未能发出。请检查地址是否完整正确；部分接口不允许浏览器直接访问，可在“设置 → 辅助模型 → 当前连接”中改用“沿用酒馆连接”或酒馆里保存的连接，由酒馆后台发出请求。',
     overloaded: '辅助接口暂时不可用（服务器繁忙），结果未采用。请稍后重试，或更换接口。',
     'rate-limited': '辅助接口请求过于频繁，已被限流，结果未采用。请稍后重试，或在“设置 → 高级”中调低“扫描并发数”。',
     network: '网络连接中断，结果未采用。请检查网络后重试。',
@@ -99,9 +100,110 @@ export function refusedRescanSummary(result) {
     if (skipped) parts.push(`${skipped} 条已跳过（原世界书已变化或条目已有改动）`);
     return `${parts.join('；')}。`;
 }
+// 1.2.0 酒馆里保存的连接（D42）。后台以 host-profile:<code> 报错（或 kind 为 host-profile 并带 reason），列表行与当前选择也带同样的 reason。
+const HOST_PROFILE_ISSUES = {
+    'unsupported-host': '当前酒馆版本未提供连接管理功能，无法使用酒馆里保存的连接。',
+    'manager-disabled': '酒馆的“连接管理”扩展已停用。请在酒馆的扩展管理中启用后，再选择保存的连接。',
+    'profiles-unavailable': '暂时无法读取酒馆里保存的连接，请稍后重试。',
+    'not-loaded': '尚未读取酒馆里保存的连接，请打开“设置 → 辅助模型”后重试。',
+    'not-chat-completion': '这套连接不是聊天补全（Chat Completion）类型，鱼忆无法使用。',
+    'missing-model': '这套连接没有指定模型。请在酒馆的连接管理中选择模型并保存。',
+    'invalid-endpoint': '这套连接的接口地址无效。请在酒馆的连接管理中检查地址。',
+    'missing-proxy': '这套连接所用的反向代理已不存在。请在酒馆中检查反向代理设置。',
+    'destination-unavailable': '无法确定这套连接的请求地址（该服务商所需的区域或部署信息不在连接配置中），鱼忆暂不支持。',
+    'unsupported-profile': '酒馆无法识别这套连接的配置，鱼忆无法使用。',
+    'header-origin-changed': '这套连接所用预设中的自定义请求头属于另一个接口地址。为避免请求头发往其他地址，本次请求未发出。请在酒馆中核对该连接所用的预设。',
+    deleted: '所选的酒馆连接已在酒馆中删除，辅助任务已暂停。请在“设置 → 辅助模型”中重新选择连接。',
+    changed: '所选的酒馆连接已在酒馆中修改（服务商、模型、地址或密钥有变化），辅助任务已暂停。请在“设置 → 辅助模型”中核对后确认继续使用。',
+    'invalid-id': '连接记录无效，请在“设置 → 辅助模型”中重新选择连接。',
+    'invalid-profile': '这套连接的配置无法读取，请在酒馆的连接管理中检查。',
+    'not-selected': '尚未选择酒馆连接。',
+    busy: '有任务正在进行，请待其完成或停止后再切换连接。',
+};
+const hostProfileCode = error => error?.kind === 'host-profile' ? error.reason ?? 'invalid-profile' : /^host-profile:(.+)$/.exec(error?.message ?? '')?.[1];
+const hostProfileText = code => !code ? '' : HOST_PROFILE_ISSUES[code] ?? '所选的酒馆连接暂时无法使用，请在“设置 → 辅助模型”中检查。';
+// A confirm click that the backend refused because the selection or its new version moved on.
+const HOST_CONFIRM_STALE = '这套连接在确认前又有变化，或已改选其他连接。请核对最新设置后重新确认。';
+/** The native profile id inside an opaque selection reference (`encodeURIComponent(id)~fingerprint`). */
+const hostNativeId = ref => {
+    const cut = typeof ref === 'string' ? ref.lastIndexOf('~') : -1;
+    if (cut < 1) return null;
+    try { return decodeURIComponent(ref.slice(0, cut)); } catch { return null; }
+};
 const auxFailureText = info => AUX_FAILURES[info.kind]
     ?? (info.status === 429 ? AUX_FAILURES['rate-limited'] : [502, 503, 504, 529].includes(info.status) ? AUX_FAILURES.overloaded : '');
-const issueText = error => { for (const [field, table] of Object.entries(ISSUES)) if (error?.[field]) return table[error[field]] ?? ''; return ''; };
+// 1.2.0 对话修改. The backend fails with dialog:<code>; suggestions it would not accept carry a reason code.
+const REBOUND_CHAT = '主世界书已更换。请先备份聊天，并在“设置 → 高级”中重新扫描整个存档，再使用对话修改。';
+// With 换书迁移 (D10) the rebound is resolved from the banner on the 资料 page; the full rescan stays the alternative.
+const REBOUND_CHAT_MIGRATION = '主世界书已更换。请先点上方提示中的“对照新旧世界书”完成同步，或备份后整本重新扫描，再使用对话修改。';
+const DIALOG_ISSUES = { busy: '其他任务正在进行，或酒馆正在生成回复。完成后再试。', unavailable: '当前聊天的记忆尚未就绪，暂时无法使用对话修改。',
+    stale: '资料、作者规则或聊天在这期间有变化，这个方案已过期。可以按最新资料重新生成。', selection: '勾选的改动中有不能保存的项，请重新勾选。',
+    instruction: '请先说明要如何修改或补充。', action: '操作无效，请重新操作。', protected: '方案中有改动涉及受保护的内容，未保存。',
+    overlap: '方案中有几处改动的范围重叠，未保存。', length: '保存后有条目会超出作者规定的长度上限，未保存。', undo: '修改记录无效，无法撤销。' };
+const DIALOG_REFUSALS = { protected: '内容受保护或被作者锁定，不能修改', 'author-rule': '不符合作者规则（锁定或长度上限）',
+    'unknown-target': '要修改的资料不在本次读取的内容中', 'unknown-change': '改动类型无效', 'unknown-field': '要修改的字段无效',
+    'invalid-text': '改动内容无效，或含有受保护的引用', 'empty-anchor': '没有指明要修改的原文', 'anchor-missing': '要修改的原句在资料中找不到',
+    'anchor-ambiguous': '要修改的原句在资料中出现了多次，无法确定位置', length: '修改后超出长度上限', conflict: '与同一方案中的其他改动冲突（同一条资料已被删除或修改）',
+    overlap: '与同一方案中的另一处修改范围重叠', 'duplicate-batch-create': '新增内容只在第一批中提出，后续批次的新增已跳过，以免重复',
+    scope: '指定的资料范围不存在', 'inventory-disabled': '物品记录未开启', 'invalid-item': '物品名称为空，或含有受保护的引用',
+    'entry-kind': '条目类型无效', 'invalid-entry': '新增条目缺少标题或正文，或含有受保护的引用' };
+const refusalText = reason => DIALOG_REFUSALS[reason] ?? '不符合保存要求';
+// view().memoryChat.availability.reason (D9 补充). Some close the input; others only hold the send button until they clear.
+const DIALOG_BLOCKED = { 'lazy-mode': '超级懒人模式下不提供对话修改。', 'chat-unavailable': '当前没有可用的聊天，或聊天尚未载入完成，暂时无法使用对话修改。',
+    uninitialized: '当前聊天尚未建立记忆。请先完成初始化，再使用对话修改。', 'source-changed': '原世界书有更新。请先在“资料”页同步变化的条目，再使用对话修改。' };
+const DIALOG_WAITING = { busy: '其他任务正在进行，完成后才能发送。', generating: '酒馆正在生成回复，完成后才能发送。',
+    'scope-pending': '本轮剧情的资料范围尚待确认，待本轮回复完成后才能发送。' };
+// Why a partial proposal stopped early: requestProgress.reason / proposal.partialReason.
+const DIALOG_STOPS = { network: '网络连接中断', unreachable: '无法连接辅助接口', incomplete: '辅助模型的输出未完整返回', cut: '辅助模型的输出中途断开',
+    length: '辅助模型的输出达到长度上限', refused: '辅助模型拒绝处理部分内容', format: '辅助模型未按要求的格式返回结果', 'rate-limited': '辅助接口请求过于频繁，已被限流',
+    overloaded: '辅助接口暂时繁忙', timeout: '辅助接口等待超时', quota: '辅助接口的订阅或额度不可用', api: '辅助接口返回了错误',
+    'no-progress': '辅助模型分页续读时没有新的进展，已停止继续请求', stopped: '已手动停止', 'batch-failed': '其中一次请求未能完成',
+    'host-profile': '所选的酒馆连接暂时无法使用', changed: '所选的酒馆连接已在酒馆中修改', deleted: '所选的酒馆连接已在酒馆中删除' };
+const dialogStopText = reason => DIALOG_STOPS[reason] ?? (HOST_PROFILE_ISSUES[reason] ? '所选的酒馆连接暂时无法使用' : '其中一次请求未能完成');
+const issueText = error => {
+    for (const [field, table] of Object.entries(ISSUES)) if (error?.[field]) return table[error[field]] ?? '';
+    return hostProfileText(hostProfileCode(error));
+};
+const dialogFailure = (error, rebound = REBOUND_CHAT) => {
+    if (error?.dwmSourceRebound) return rebound;
+    const code = /^dialog:(.+)$/.exec(error?.message ?? '')?.[1];
+    if (code) return code === 'format' ? AUX_FAILURES.format : DIALOG_ISSUES[code] ?? DIALOG_WAITING[code] ?? DIALOG_BLOCKED[code] ?? '对话修改未完成，请稍后重试。';
+    const aux = error && auxFailureText({ kind: error.kind ?? error.dwmResponseKind, status: error.status ?? error.httpStatus });
+    return issueText(error) || (aux ? `${aux}\n${error.message ?? ''}`.trim() : '') || error?.message || '对话修改未完成，请稍后重试。';
+};
+// 1.2.0 换书迁移 (D10). The backend fails with migration:<code>; a failed migration leaves the old memory untouched.
+const MIGRATION_ISSUES = {
+    busy: '有其他任务正在进行，或酒馆正在载入聊天、生成回复。请待其完成后再试。',
+    unavailable: '当前无法对照新旧世界书：记忆尚未就绪、主世界书没有更换，或有其他任务正在进行。请稍后再试。',
+    stale: '对照之后，存档、聊天或世界书已有变化，或有其他任务正在进行，本次对照已失效。请重新对照新旧世界书。',
+    'source-changed': '对照之后，新世界书的内容已有变化，本次对照已失效。请重新对照新旧世界书。',
+    'connection-changed': '迁移期间，辅助模型的连接或请求设置已有变化，迁移未完成。请重新对照新旧世界书后再试。',
+    'duplicate-uid': '新世界书中有编号重复的条目，无法逐条对照。请在酒馆中检查这本世界书，或改为整本重新扫描。',
+    'ambiguous-origin': '新世界书中有多个条目对应同一条旧条目，无法逐条对照。请改为整本重新扫描。',
+    decision: '处理方式的选择无效，请重新对照新旧世界书。',
+    refused: '辅助模型拒绝扫描部分新增或有改动的条目，迁移未完成。可更换辅助模型后重试，或改为整本重新扫描。',
+    'missing-baseline': '存档中缺少部分条目的原书记录，无法迁移。请改为整本重新扫描。' };
+const migrationCode = error => /^migration:(.+)$/.exec(error?.message ?? '')?.[1];
+// migration:busy on 确认同步 is checked before the held plan, so the comparison and its choices stay valid.
+const MIGRATION_BUSY_KEPT = '有其他任务正在进行，或酒馆正在载入聊天、生成回复，迁移尚未开始。本次对照仍然有效，所选的处理方式已保留；请待其完成后再点“确认同步”。旧记忆保持不变。';
+const migrationFailure = error => {
+    const code = migrationCode(error);
+    const text = code ? MIGRATION_ISSUES[code] ?? '迁移未完成，请重新对照新旧世界书。'
+        : error?.message === '存档已切换，本次处理已作废' ? '聊天已切换，本次迁移已作废。' : '';
+    if (text) return `${text}旧记忆保持不变。`;
+    const host = hostProfileText(hostProfileCode(error));
+    if (host) return `${host}\n迁移未完成，旧记忆保持不变。`;
+    const aux = error && auxFailureText({ kind: error.kind ?? error.dwmResponseKind, status: error.status ?? error.httpStatus });
+    return `${aux ? `${aux}\n` : ''}迁移未完成，旧记忆保持不变。${error?.message ? `\n${error.message}` : ''}`;
+};
+/** The notice after a migration, from {scanned, retained, removed, held}. */
+function migrationSummary(result, book = '') {
+    const count = value => Array.isArray(value) ? value.length : Number(value) || 0;
+    const scanned = count(result?.scanned), retained = count(result?.retained), removed = count(result?.removed), held = count(result?.held);
+    const parts = [scanned && `重新扫描 ${scanned} 条新增或有改动的条目`, retained && `保留 ${retained} 条旧条目作为独立资料`, removed && `删除 ${removed} 条`].filter(Boolean);
+    return `已迁移到${book ? `《${book}》` : '新世界书'}${parts.length ? `：${parts.join('，')}` : '，没有需要重新扫描的条目'}。故事脉络、事件和物品均已保留。`
+        + (held ? `另有 ${held} 条条目的剧情修改未能与新原文自动合并，暂按当前版本使用，请在下方提示中逐条选择处理方式。` : '');
+}
 const display = value => typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '';
 const timeOf = value => {
     if (!value) return '尚无时间记录';
@@ -157,6 +259,10 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     const summaryDrafts = new Map();
     let applicationSelection = new Set(), applicationPositions = {}, applicationKey = null;
     let connectionChoice = null, profileNameDraft = '', connectionDraftKey = null;
+    // D42: the saved SillyTavern connections are read once per visit to 设置 → 辅助模型; the host's profile events refresh them meanwhile.
+    // Summaries seen in this page session, by selection reference, so a later change or deletion can still name what was selected.
+    let hostRefreshed = false;
+    const hostSeen = new Map();
     const entryDrafts = new Map(), poolDrafts = new Map(), expanded = new Set(), scrollPositions = new Map();
     const connectionDraft = { endpoint: '', model: '', apiKey: '', maxOutputTokens: undefined, headers: [] };
     const storage = (() => { try { return doc.defaultView?.localStorage ?? null; } catch { return null; } })();
@@ -168,6 +274,15 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     let databaseNoticeDismissed = (() => { try { return storage?.getItem('dwm.database-notice-dismissed.v1') === '1'; } catch { return false; } })();
     const dismissDatabaseNotice = () => { databaseNoticeDismissed = true; try { storage?.setItem('dwm.database-notice-dismissed.v1', '1'); } catch { /* The notice simply returns next load. */ } };
     const dismissLazyIntro = () => { lazyIntroDismissed = true; try { storage?.setItem('dwm.lazy-intro-dismissed.v1', '1'); } catch { /* The note simply returns next load. */ } };
+    // 1.2.0 对话修改. 直接保存 is a per-browser habit, like the list width. The conversation itself lives in the controller.
+    let chatAutoApply = (() => { try { return storage?.getItem('dwm.chat-auto-apply.v1') === '1'; } catch { return false; } })();
+    let chatSeen = -1, chatScrollTop = 0, chatDraft = '', chatEstimateText = '', chatEstimate = null, chatEstimateTimer = null;
+    let chatSending = null, chatFailure = null;
+    const chatExcluded = new Map(), chatShown = new Set(), chatUndone = new Set();
+    // 1.2.0 换书迁移: the comparison is read-only; choices stay here until 确认同步. The result notice stays until dismissed.
+    const canMigrate = typeof controller.previewBookMigration === 'function' && typeof controller.applyBookMigration === 'function';
+    const reboundChat = canMigrate ? REBOUND_CHAT_MIGRATION : REBOUND_CHAT, chatFailureText = error => dialogFailure(error, reboundChat);
+    let migration = null, migrationChoices = new Map(), migrationResult = null, migrationIssue = '';
 
     /* ---------- builders ---------- */
     const h = (tag, className = '', content) => {
@@ -212,7 +327,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     function selectField(label, value, options, onChange, key = label) {
         const wrap = h('label', 'dwm-field'); wrap.append(h('span', 'dwm-label', label));
         const input = focusKey(h('select'), key);
-        for (const [id, text] of options) { const option = h('option', '', text); option.value = id; input.append(option); }
+        for (const [id, text, disabled] of options) { const option = h('option', '', text); option.value = id; if (disabled) option.disabled = true; input.append(option); }
         input.value = value;
         input.addEventListener('change', () => onChange(input.value));
         wrap.append(input); return { wrap, input };
@@ -297,7 +412,9 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     }
     function progressText(progress) {
         if (typeof progress === 'string') return progress;
-        const stage = progress?.stage === 'export-reuse' ? '沿用旧聊天的记忆' : progress?.stage === 'refused-scan' ? '重新扫描未扫描的条目' : typeof progress?.stage === 'string' ? progress.stage : '正在处理';
+        // D10: five named stages; an older backend without `phase` keeps the plain count.
+        if (progress?.stage === 'migration' && progress.phase) return migrationProgressText(progress);
+        const stage = progress?.stage === 'export-reuse' ? '沿用旧聊天的记忆' : progress?.stage === 'refused-scan' ? '重新扫描未扫描的条目' : progress?.stage === 'migration' ? '正在迁移到新世界书' : typeof progress?.stage === 'string' ? progress.stage : '正在处理';
         const done = Number(progress?.done), total = Number(progress?.total);
         return Number.isFinite(done) && Number.isFinite(total) && total > 0 ? `${stage} · ${Math.max(0, done)} / ${total}` : stage;
     }
@@ -332,7 +449,9 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     }
 
     /* ---------- frame ---------- */
-    const TABS = [['library', '资料'], ['round', '本轮'], ['log', '记录'], ['settings', '设置']];
+    const TABS = [['library', '资料'], ['chat', '对话修改'], ['round', '本轮'], ['log', '记录'], ['settings', '设置']];
+    // 对话修改 needs the 1.2.0 backend and is not offered in 超级懒人模式.
+    const workspaceTabs = view => TABS.filter(([id]) => id !== 'chat' || (typeof controller.memoryChat === 'function' && !view.lazy?.enabled && !view.settings?.lazyMode));
     function render() {
         if (destroyed) return;
         if (composing) { queuedRender = true; return; }
@@ -342,10 +461,11 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         catch (error) { container.replaceChildren(h('p', 'dwm-error', error?.message || '无法读取当前状态')); return; }
         if (lastSaveId !== (view.save?.id ?? null)) {
             lastSaveId = view.save?.id ?? null; selected = null; mobileDetail = false; editing = false; detailView = 'content'; localPreview = null; overviewFilter = ''; extraDraft = null;
-            entryDrafts.clear(); poolDrafts.clear(); scrollPositions.clear(); picked.clear(); selectMode = false; tierMenu = null; dialog = null;
+            entryDrafts.clear(); poolDrafts.clear(); scrollPositions.clear(); picked.clear(); selectMode = false; tierMenu = null; dialog = null; migration = null; migrationChoices = new Map();
             transferDraft = null; transferBook = ''; clearTransferDownload(); clearLazyDownload();
         }
         const lazy = Boolean(view.lazy?.enabled);
+        if (lazy || tab !== 'settings' || settingsNav !== 'model') hostRefreshed = false;
         appearance?.setVariant?.(lazy ? 'lazy' : 'full');
         gateIds = new Set(view.gateIds ?? []); alwaysRuleIds = new Set(view.authorAlwaysIds ?? []); currentBook = view.sourceBook; heldIds = new Set(view.sourceSync?.held ?? []); heldSources = new Map((view.sourceChanges?.held ?? []).map(item => [item.id, item]));
         promptPreview.setContext(`${view.save?.id ?? ''}:${view.sourceBook ?? ''}`);
@@ -357,6 +477,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             if (!statusSlot) { const head = h('header', 'dwm-head'); head.append(h('strong', 'dwm-head-title', '鱼忆 · 超级懒人模式')); shell.append(head); }
             shell.append(renderLazy(view));
         } else renderWorkspace(shell, view);
+        if (dialog === 'migration' && !migration) dialog = null;
         if (dialog) shell.append(renderDialog(view));
         // A toast plays once. Every render rebuilds the shell, so resume the animation
         // where it was instead of replaying it, and drop the notice once it has faded.
@@ -387,15 +508,17 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         const status = renderStatus(view);
         if (statusSlot) statusSlot.replaceChildren(status);
         else { const head = h('header', 'dwm-head'); head.append(h('strong', 'dwm-head-title', titleText(view) ? `鱼忆 · ${titleText(view)}` : '鱼忆'), status); shell.append(head); }
+        const tabs = workspaceTabs(view);
+        if (!tabs.some(([id]) => id === tab)) tab = 'library';
         const nav = h('nav', 'dwm-tabs'); nav.setAttribute('aria-label', '鱼忆工作台'); nav.setAttribute('role', 'tablist');
-        TABS.forEach(([id, title], index) => {
+        tabs.forEach(([id, title], index) => {
             const b = button(title, () => navigate(id), { navigation: true, key: `tab-${id}`, className: `dwm-tab ${tab === id ? 'dwm-active-tab' : ''}` });
             if (id === 'library' && view.save?.initialized) b.append(h('span', 'dwm-tab-count', Object.keys(view.save.data?.entries ?? {}).length));
             b.id = `${panelId}-tab-${id}`; b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', String(tab === id)); b.setAttribute('aria-controls', `${panelId}-content`); b.tabIndex = tab === id ? 0 : -1;
             b.addEventListener('keydown', event => {
-                const next = event.key === 'ArrowRight' ? (index + 1) % TABS.length : event.key === 'ArrowLeft' ? (index + TABS.length - 1) % TABS.length : event.key === 'Home' ? 0 : event.key === 'End' ? TABS.length - 1 : -1;
+                const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
                 if (next < 0) return;
-                event.preventDefault(); navigate(TABS[next][0]); container.querySelector(`#${panelId}-tab-${TABS[next][0]}`)?.focus();
+                event.preventDefault(); navigate(tabs[next][0]); container.querySelector(`#${panelId}-tab-${tabs[next][0]}`)?.focus();
             }); nav.append(b);
         }); shell.append(nav);
         // All task cancellation comes from the runtime's actual activity. Do not
@@ -423,6 +546,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (tab === 'settings') renderSettings(content, view);
         else if (!view.save?.initialized && tab !== 'log') renderFirstRun(content, view);
         else if (tab === 'library') renderLibrary(content, view);
+        else if (tab === 'chat') renderChat(content, view);
         else if (tab === 'round') renderRound(content, view);
         else renderLog(content, view);
         shell.append(content);
@@ -469,6 +593,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             const explain = info.kind === 'storage-version' && info.storageFormat === 'reverted-dev2-source-layers'
                 ? '这份存档由测试版 1.1.5-dev.2 写入，该存档格式已在后续版本撤回，当前版本无法读取。为避免覆盖原有数据，鱼忆已暂停处理这个聊天。请恢复使用 dev.2 之前导出的聊天备份。'
                 : info.action === 'rollback' ? '删除或切换楼层后，鱼忆未能保存回退后的记忆。为避免发送已删除楼层的内容，下次发送前会再次回退，回退完成前不注入记忆。请确认酒馆仍在运行、聊天可以正常保存。'
+                : info.kind === 'host-profile' ? hostProfileText(info.reason ?? hostProfileCode({ message: view.error }))
                 : STORAGE_REASONS[info.storageReason] ?? auxFailureText(info);
             const error = details(`任务未完成：${view.status || '需要处理'}`, 'task-error', 'dwm-disclosure dwm-error-box');
             if (explain) error.append(h('p', '', explain));
@@ -512,6 +637,12 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         }
         const changes = view.sourceChanges;
         if (changes?.unavailable?.length) feedback.append(h('p','dwm-muted',`来源世界书不可用：${changes.unavailable.join('、')}。已加入的条目照常使用；该书恢复后可同步更新。`));
+        if (migrationResult && migrationResult.chatId === view.chatId) {
+            const box = h('div', 'dwm-banner dwm-migration-result'); box.setAttribute('role', 'status');
+            box.append(h('p', '', migrationResult.text),
+                button('×', () => { migrationResult = null; render(); }, { key: 'migration-result-dismiss', ghost: true, navigation: true, className: 'dwm-link-button dwm-banner-close', title: '不再显示这条提示' }));
+            feedback.append(box);
+        }
         if (changes?.held?.length) {
             const box = h('div', 'dwm-banner'), line = h('p', '', `原书有 ${changes.held.length} 条更新无法自动合并，需要选择处理方式：`);
             changes.held.slice(0, 6).forEach((item, index) => { if (index) line.append('、'); line.append(button(item.title || '未命名条目', () => openEntry(item.id), { navigation: true, ghost: true, className: 'dwm-link-button', key: `held-link-${item.id}` })); });
@@ -519,11 +650,20 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             box.append(line, h('p', 'dwm-muted', '选择之前，这些条目按当前版本使用，不影响其他条目。')); box.setAttribute('role', 'status'); feedback.append(box);
         }
         if (changes?.rebound) {
-            // A new binding is not a list of edits to the old book; only a rescan (or, later, a migration) can adopt it.
+            // A new binding is not a list of edits to the old book: compare the two books (D10), or rescan the whole save.
             const box = h('div', 'dwm-banner dwm-banner-warn');
-            box.append(h('p', '', `主世界书已从《${changes.previousBook ?? '原世界书'}》更换为《${changes.currentBook ?? '新世界书'}》。重新扫描之前，鱼忆暂停整理和挑选资料，按原世界书发送，旧记忆保留。`),
-                h('p', 'dwm-muted', '请先在酒馆导出本聊天的 JSONL 备份，再重新扫描整个存档。扫描会多次调用模型，成功后替换动态资料，失败时保留旧资料。'),
-                row(button('备份后重新扫描…', () => { settingsNav = 'advanced'; navigate('settings'); }, { primary: true, navigation: true, key: 'rebound-rescan' })));
+            const books = `主世界书已从《${changes.previousBook ?? '原世界书'}》更换为《${changes.currentBook ?? '新世界书'}》。`;
+            if (canMigrate) {
+                const migrating = (view.activities?.length ? view.activities : [view.activity]).some(a => a?.kind === 'migration');
+                box.append(h('p', '', `${books}同步之前，鱼忆暂停整理和挑选资料，按原世界书发送，旧记忆保留。`));
+                if (migrating) box.append(h('p', 'dwm-muted', `${progressText(view.progress?.stage === 'migration' ? view.progress : '正在迁移到新世界书')}。完成前旧记忆保持不变。`));
+                box.append(row(button('对照新旧世界书', () => openMigration(), { primary: true, key: 'migration-open', disabled: Boolean(view.activity) || migrating || !view.save?.initialized }),
+                    button('整本重新扫描…', () => { settingsNav = 'advanced'; navigate('settings'); }, { navigation: true, ghost: true, key: 'rebound-rescan' })));
+            } else {
+                box.append(h('p', '', `${books}重新扫描之前，鱼忆暂停整理和挑选资料，按原世界书发送，旧记忆保留。`),
+                    h('p', 'dwm-muted', '请先在酒馆导出本聊天的 JSONL 备份，再重新扫描整个存档。扫描会多次调用模型，成功后替换动态资料，失败时保留旧资料。'),
+                    row(button('备份后重新扫描…', () => { settingsNav = 'advanced'; navigate('settings'); }, { primary: true, navigation: true, key: 'rebound-rescan' })));
+            }
             box.setAttribute('role', 'status'); feedback.append(box);
         } else if (changes?.changed) {
             const box = h('div', 'dwm-banner dwm-banner-warn');
@@ -591,7 +731,11 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     function renderLazy(view) {
         const page = h('div', 'dwm-lazy'); page.dataset.scroll = 'lazy';
         const head = lazyHeadline(view), status = view.lazy.status ?? {};
-        const attention = lazyAttention(view.lazy.attention, { connectionMode: view.connectionMode, capacityPercent: view.lazy.capacityPercent });
+        const context = { connectionMode: view.connectionMode, capacityPercent: view.lazy.capacityPercent, migration: canMigrate, hostIssue: hostProfileText };
+        const attention = lazyAttention(view.lazy.attention, context);
+        // D42: a connection issue behind a higher-priority attention (换书) still gets its own card.
+        const issue = view.lazy.connectionIssue, issueCard = issue && view.lazy.attention?.reason !== 'host-profile' ? lazyAttention(issue, context) : null;
+        const hostIssue = issue ?? (view.lazy.attention?.reason === 'host-profile' ? view.lazy.attention : null);
         const hero = h('section', 'dwm-lazy-hero'); hero.dataset.tone = head.tone;
         const icon = h('span', 'dwm-lazy-icon'); icon.setAttribute('aria-hidden', 'true');
         const copy = h('div', 'dwm-lazy-copy'), title = focusKey(h('h3', '', head.title), 'lazy-hero'); title.tabIndex = -1;
@@ -612,25 +756,31 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         }
         if (status.deferredTurn) { const now = h('p', 'dwm-lazy-note dwm-lazy-now', '本轮按原世界书发送，扫描将在回复结束后继续。'); now.setAttribute('role', 'status'); page.append(now); }
         if (localError) { const error = h('p', 'dwm-error', localError); error.setAttribute('role', 'alert'); page.append(error); }
-        if (attention) {
+        const renderCard = (copy, withDownload) => {
             const card = h('section', 'dwm-lazy-card'); card.setAttribute('aria-label', '需要处理');
-            for (const text of attention.body.filter(Boolean)) card.append(h('p', '', text));
-            const actions = { retry: () => button(attention.retryLabel, retryLazy, { primary: true, key: 'lazy-retry', disabled: Boolean(view.activity) || view.lazy.retry?.state === 'checking' }),
+            for (const text of copy.body.filter(Boolean)) card.append(h('p', '', text));
+            const actions = { retry: () => button(copy.retryLabel, retryLazy, { primary: true, key: 'lazy-retry', disabled: Boolean(view.activity) || view.lazy.retry?.state === 'checking' }),
                 export: () => typeof exportProblem === 'function' && button('导出本次问题', () => call(async () => {
                     const data = await exportProblem(); clearLazyDownload();
                     const api = doc.defaultView?.URL ?? globalThis.URL, BlobType = doc.defaultView?.Blob ?? globalThis.Blob;
                     lazyDownload = { api, url: api.createObjectURL(new BlobType([JSON.stringify(data, null, 2)], { type: 'application/json' })) };
                 }, '文件已生成，请点击“下载问题文件”保存'), { key: 'lazy-export' }),
                 ignore: () => button('忽略', () => { pendingFocusKey = 'lazy-hero'; background(() => controller.lazyIgnore()); }, { key: 'lazy-ignore', disabled: Boolean(view.activity) }),
-                'to-manual': () => button('切换到高级模式', () => { dialog = 'lazy-to-manual'; render(); }, { primary: true, navigation: true, key: 'lazy-to-manual-card' }) };
-            card.append(row(...attention.actions.map(action => actions[action]())));
-            if (lazyDownload) {
+                'confirm-host': () => button(copy.confirmLabel, () => {
+                    const name = hostIssue?.comparison?.after?.name || hostIssue?.comparison?.before?.name || '';
+                    call(() => confirmHostChange({ selectedId: view.hostConnections?.selectedId ?? null, comparison: hostIssue?.comparison ?? null }), `已确认，继续使用酒馆连接${name ? `“${name}”` : ''}`);
+                }, { primary: true, key: 'lazy-host-confirm', disabled: busy || Boolean(view.activity) }),
+                'to-manual': () => button('切换到高级模式', () => { dialog = 'lazy-to-manual'; render(); }, { primary: true, navigation: true, key: copy === attention ? 'lazy-to-manual-card' : 'lazy-to-manual-issue' }) };
+            card.append(row(...copy.actions.map(action => actions[action]())));
+            if (withDownload && lazyDownload) {
                 const link = h('a', 'dwm-button', '下载问题文件'); link.href = lazyDownload.url; link.download = '鱼忆-本次问题.json';
                 card.append(row(link), h('p', 'dwm-lazy-fine', '文件包含相关剧情和提示词，发送给作者前请先核对。'));
             }
-            if (attention.fine) card.append(h('p', 'dwm-lazy-fine', attention.fine));
-            page.append(card);
-        }
+            if (copy.fine) card.append(h('p', 'dwm-lazy-fine', copy.fine));
+            return card;
+        };
+        if (attention) page.append(renderCard(attention, true));
+        if (issueCard) page.append(renderCard(issueCard, false));
         const refusedCard = renderRefusedNotice(view, true);
         if (refusedCard) page.append(refusedCard);
         const databaseCard = renderDatabaseNotice(view, true);
@@ -652,7 +802,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         economyLabel.append(economySwitch(view.settings ?? {}, 'lazy-economy')); foot.append(economyLabel);
         if (view.settings?.economyMode === true) page.append(h('p', 'dwm-lazy-note', `省钱模式已开启：挑选资料只参考最近 ${view.settings.selectionRecentTurns ?? 12} 轮，每 ${view.settings.maintenanceEvery ?? DEFAULT_SETTINGS.maintenanceEvery} 次 AI 回复整理一次，偶尔会漏掉较早的细节。`));
         if (appearance) { const label = h('span', 'dwm-lazy-label', '悬浮气泡'); label.append(bubbleSegments()); foot.append(label); }
-        if (!attention?.actions.includes('to-manual')) foot.append(button('高级模式', () => { dialog = 'lazy-to-manual'; render(); }, { navigation: true, key: 'lazy-to-manual' }));
+        if (![attention, issueCard].some(card => card?.actions.includes('to-manual'))) foot.append(button('高级模式', () => { dialog = 'lazy-to-manual'; render(); }, { navigation: true, key: 'lazy-to-manual' }));
         page.append(foot);
         return page;
     }
@@ -753,7 +903,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             if (typeof controller.exportMemory === 'function') menu.append(
                 item('导入旧总结', '从附加世界书或文件导入', () => { transferDraft = null; dialog = 'import'; render(); }, unavailable));
             const rebound = Boolean(view.sourceChanges?.rebound);
-            menu.append(item('同步原世界书的更新', rebound ? '主世界书已更换，需要重新扫描' : '主世界书及已加入条目的来源世界书', () => call(() => controller.syncSourceChanges()),
+            menu.append(item('同步原世界书的更新', rebound ? (canMigrate ? '主世界书已更换，请先对照新旧世界书' : '主世界书已更换，需要重新扫描') : '主世界书及已加入条目的来源世界书', () => call(() => controller.syncSourceChanges()),
                 unavailable || rebound || !view.sourceChanges?.changed && !view.sourceChanges?.pendingScan?.length));
             anchor.append(menu);
         }
@@ -830,7 +980,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         if (undo?.canUndo && undo.kind !== 'summary' && undoDismissed !== undo.id) {
             const banner = h('div', 'dwm-banner dwm-undo-banner'); banner.setAttribute('role', 'status');
             const names = undo.titles.slice(0, 2).map(t => `「${t}」`).join('、') + (undo.titles.length > 2 ? ` 等 ${undo.titles.length} 条` : '');
-            banner.append(h('span', '', undo.automatic ? `整理记忆时自动合并了${names}` : { delete: `已删除${names}`, merge: `已合并为「${undo.titles[0]}」`, condense: `已精简${names}` }[undo.kind] ?? '已修改资料'),
+            banner.append(h('span', '', undo.automatic ? `整理记忆时自动合并了${names}` : { delete: `已删除${names}`, merge: `已合并为「${undo.titles[0]}」`, condense: `已精简${names}`, dialog: '已保存对话修改中的改动' }[undo.kind] ?? '已修改资料'),
                 button('撤销', () => call(() => controller.manual({ type: 'entry-change-undo', undoId: undo.id, confirmed: true, expectedSaveId: undo.saveId, expectedRevision: undo.revision }), '已撤销'), { key: 'entry-undo', ghost: true, className: 'dwm-link-button', disabled: Boolean(view.activity) }),
                 button('×', () => { undoDismissed = undo.id; render(); }, { key: 'entry-undo-dismiss', ghost: true, navigation: true, className: 'dwm-link-button', title: '不再显示这条提示' }));
             tools.append(banner);
@@ -1055,12 +1205,408 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         const actions = row(count, discard, save); actions.classList.add('dwm-edit-actions');
         box.append(input.wrap, actions);
     }
+    /* ---------- 对话修改（1.2.0） ---------- */
+    // Whole-book requests, plus requests that add new material; single-entry edits are faster on the 资料 page.
+    const CHAT_EXAMPLES = ['统一同一人物的称呼', '合并重复的事件', '按目前的剧情生成几个可能发生的事件'];
+    const CHANGE_GROUPS = [['update', '修改条目'], ['create', '新增条目'], ['delete', '删除条目'], ['summary', '故事脉络'], ['inventory', '物品']];
+    const FIELD_NAMES = { title: '标题', intro: '简介', retrieveWhen: '发送条件', segment: '正文' };
+    const CHAT_ESTIMATE_MS = 400, CHAT_LARGE_READ = 300000;
+    const readSize = chars => chars >= 10000 ? `${(chars / 10000).toFixed(1).replace(/\.0$/, '')} 万字` : `${countOf(chars)} 字`;
+    const chatActivity = view => (view.activities ?? [view.activity]).find(a => a?.kind === 'memory-dialog') ?? null;
+    function typeChat(value) {
+        chatDraft = value;
+        // Estimating reads the whole book; wait until typing pauses.
+        clearTimeout(chatEstimateTimer);
+        chatEstimateTimer = setTimeout(() => { chatEstimateTimer = null; chatEstimateText = chatDraft.trim(); render(); }, CHAT_ESTIMATE_MS);
+    }
+    /** How much one send reads, from the backend; the same book, conversation and text are estimated once. */
+    function estimateChat(view, chat, pending) {
+        if (typeof controller.memoryChatEstimate !== 'function') return null;
+        const key = [view.save?.id, view.save?.revision, chat.messages.length, Boolean(view.sourceChanges?.rebound)].join(':');
+        // Refusals are cheap (checked before the book is read) and may lift without a view change, e.g. when a reply finishes.
+        const fresh = chatEstimate && chatEstimate.key === key && chatEstimate.text === chatEstimateText && !chatEstimate.error;
+        if (pending || fresh || (chatEstimate?.key === key && chatEstimateTimer)) return chatEstimate;
+        try { chatEstimate = { key, text: chatEstimateText, result: controller.memoryChatEstimate(chatEstimateText) }; }
+        catch (error) { chatEstimate = { key, text: chatEstimateText, error, result: chatEstimate?.key === key ? chatEstimate.result : null }; }
+        return chatEstimate;
+    }
+    /** Sends and regenerations run in the background; the page stays usable and offers 停止. */
+    function runChat(operation, sending) {
+        if (destroyed) return;
+        localError = ''; notice = ''; chatFailure = null; chatSending = sending;
+        Promise.resolve().then(operation)
+            .catch(error => {
+                if (destroyed) return;
+                const count = controller.view().memoryChat?.messages?.length ?? 0;
+                chatFailure = error?.dwmCancelled || error?.dwmYielded ? { text: '已停止，这次回复未采用。', count, stopped: true } : { text: chatFailureText(error), count };
+            })
+            .finally(() => { chatSending = null; if (!destroyed) render(); });
+        render();
+    }
+    function renderChat(parent, view) {
+        const chat = view.memoryChat ?? { messages: [], pending: false };
+        // Saving a proposal runs as the same activity kind; only a send or a regeneration marks the conversation pending.
+        const activity = chatActivity(view), pending = Boolean(chat.pending || chatSending);
+        const estimate = estimateChat(view, chat, pending);
+        const code = /^dialog:(.+)$/.exec(estimate?.error?.message ?? '')?.[1];
+        // Input stays closed while the book cannot be edited; a busy backend only holds the send button.
+        // The backend states availability and its reason (D9 补充); older backends leave it to the estimate and the source state.
+        const otherWork = (view.activities ?? [view.activity]).some(a => a && a.kind !== 'memory-dialog');
+        let blocked, waiting;
+        if (chat.availability) {
+            const reason = chat.availability.available ? null : chat.availability.reason;
+            blocked = reason === 'source-rebound' ? reboundChat : DIALOG_BLOCKED[reason] ?? '';
+            // Saving a proposal is itself a memory-dialog activity; the disabled button says enough then.
+            waiting = blocked || pending || !reason || (reason === 'busy' && !otherWork && activity) ? '' : DIALOG_WAITING[reason] ?? '当前暂时无法发送，请稍后再试。';
+        } else {
+            blocked = view.sourceChanges?.rebound || estimate?.error?.dwmSourceRebound ? reboundChat
+                : view.sourceChanges?.changed ? DIALOG_BLOCKED['source-changed'] : code === 'unavailable' ? DIALOG_ISSUES.unavailable : '';
+            waiting = !blocked && !pending && (otherWork || code === 'busy') ? '其他任务正在进行，或酒馆正在生成回复。完成后才能发送。' : '';
+        }
+        const page = h('div', 'dwm-chat-page');
+        const reset = chat.messages.length ? button('清空对话', () => call(async () => {
+            const result = await controller.memoryChat({ type: 'reset' }).catch(error => { throw new Error(chatFailureText(error)); });
+            chatFailure = null; chatExcluded.clear(); chatShown.clear(); return result;
+        }, '对话已清空'), { ghost: true, navigation: true, key: 'chat-reset', disabled: pending }) : null;
+        if (blocked) page.append(h('p', 'dwm-warning', blocked));
+        const log = h('div', 'dwm-chat-log'); log.setAttribute('role', 'log'); log.setAttribute('aria-live', 'polite');
+        // The conversation is cleared on reload; the backend keeps a receipt of each save and undo on this story path.
+        const receipt = latestReceipt(chat);
+        if (receipt) log.append(receiptCard(receipt, view));
+        if (!chat.messages.length && !chatSending?.text) {
+            const empty = h('div', 'dwm-chat-empty');
+            empty.append(h('p', 'dwm-muted', '通过对话指挥AI进行全局修改。'));
+            const examples = h('div', 'dwm-chat-examples');
+            CHAT_EXAMPLES.forEach((text, index) => examples.append(button(text, () => { chatDraft = text; chatEstimateText = text; pendingFocusKey = 'chat-input'; render(); },
+                { navigation: true, ghost: true, className: 'dwm-chip', key: `chat-example-${index}`, disabled: Boolean(blocked) })));
+            empty.append(examples);
+            log.append(empty);
+        }
+        for (const message of chat.messages) log.append(chatMessage(message, view));
+        // The backend records the player's line once the book is checked; show it from the first moment.
+        if (chatSending?.text && chat.messages.length <= chatSending.count) log.append(chatMessage({ role: 'user', text: chatSending.text }, view));
+        if (pending) {
+            const typing = h('div', 'dwm-chat-msg dwm-chat-assistant dwm-chat-typing'); typing.append(h('p', '', '辅助模型正在读取世界书并思考…'));
+            // Live progress from the backend; the total grows when a batch is paged, split or corrected. Before it starts, the estimate.
+            const live = chat.pending && chat.requestProgress?.state === 'running' ? chat.requestProgress : null;
+            const done = Number(live?.completedRequests), total = Number(live?.totalRequests), failed = Number(live?.failedRequests) || 0, batches = estimate?.result?.batches;
+            if (Number.isFinite(done) && Number.isFinite(total) && total > 0) {
+                typing.append(h('p', 'dwm-muted dwm-chat-progress', `已完成 ${countOf(done)} / ${countOf(total)} 次请求${failed ? `，其中 ${countOf(failed)} 次未成功，已重新请求` : ''}`));
+            } else if (batches > 1) typing.append(h('p', 'dwm-muted', `本次约分 ${countOf(batches)} 次请求辅助模型，世界书较大时需要较长时间。`));
+            log.append(typing);
+        } else if (chatFailure && chatFailure.count === chat.messages.length) {
+            const failed = h('div', 'dwm-chat-msg dwm-chat-assistant'); failed.append(h('p', chatFailure.stopped ? 'dwm-muted' : 'dwm-error', chatFailure.text)); log.append(failed);
+        }
+        page.append(log);
+        // New messages scroll into view; re-renders for other reasons keep the reader's place.
+        const count = chat.messages.length * 2 + (pending ? 1 : 0) + (chatFailure ? 1 : 0);
+        if (count !== chatSeen) { chatSeen = count; queueMicrotask(() => { log.scrollTop = log.scrollHeight; }); } else queueMicrotask(() => { log.scrollTop = chatScrollTop; });
+        log.addEventListener('scroll', () => { chatScrollTop = log.scrollTop; });
+        const composer = h('div', 'dwm-chat-composer');
+        const input = focusKey(h('textarea', 'dwm-chat-input'), 'chat-input'); input.value = chatDraft; input.rows = 2; input.disabled = Boolean(blocked);
+        input.placeholder = chat.messages.some(m => m.proposal?.state === 'open') ? '想调整方案，直接说明哪里需要修改' : '说明要如何修改或补充这本世界书';
+        input.setAttribute('aria-label', '对话内容');
+        const send = () => {
+            const text = chatDraft.trim(); if (!text || pending || blocked || waiting || activity) return;
+            clearTimeout(chatEstimateTimer); chatEstimateTimer = null;
+            chatDraft = ''; chatEstimateText = ''; pendingFocusKey = 'chat-input';
+            runChat(() => controller.memoryChat({ type: 'send', text, autoApply: chatAutoApply }), { text, count: chat.messages.length });
+        };
+        input.addEventListener('input', () => typeChat(input.value));
+        input.addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); send(); } });
+        composer.append(input, pending ? button('停止', () => cancelTask(activity?.id), { key: 'chat-send', navigation: true, disabled: !activity })
+            : button('发送', send, { primary: true, key: 'chat-send', navigation: true, disabled: Boolean(blocked || waiting || activity) }));
+        // One quiet line under the input: estimate, save mode, notes on demand.
+        const meta = h('div', 'dwm-chat-meta');
+        const read = estimate?.result, chars = Number(read?.inputChars), batches = Number(read?.batches);
+        if (Number.isFinite(chars) && chars > 0 && Number.isFinite(batches) && batches > 0) {
+            // Books run to thousands of entries and one send can take dozens of requests; say so before the player sends.
+            const large = chars >= CHAT_LARGE_READ;
+            meta.append(h('span', `dwm-chat-estimate${large ? ' dwm-warning' : ' dwm-muted'}`,
+                `约读取 ${readSize(chars)} · ${batches > 1 ? `分 ${countOf(batches)} 次请求` : '1 次请求'}${large ? '，读取量较大，耗时和费用相应增加' : ''}`));
+        } else if (estimate?.error && !blocked && !waiting && code !== 'busy') meta.append(h('span', 'dwm-muted', '暂时无法估算读取量'));
+        const direct = h('label', 'dwm-chat-direct'), box = focusKey(h('input'), 'chat-mode');
+        box.type = 'checkbox'; box.checked = chatAutoApply;
+        box.addEventListener('change', () => {
+            chatAutoApply = box.checked;
+            try { storage?.setItem('dwm.chat-auto-apply.v1', chatAutoApply ? '1' : '0'); } catch { /* Only a convenience. */ }
+            render();
+        });
+        direct.append(box, h('span', '', '直接保存'));
+        meta.append(direct);
+        if (reset) meta.append(reset);
+        const notes = details('说明', 'chat-notes', 'dwm-disclosure dwm-chat-notes'), list = h('ul', 'dwm-plain-list');
+        for (const text of [
+            '辅助模型读取整本动态世界书（全部条目、故事脉络和物品），先给出方案，勾选确认后才保存；勾选“直接保存”时改动直接保存。两种方式都可以撤销最近一次，中途未完成的方案仍需手动确认。',
+            '只修改鱼忆的动态资料，不改原世界书；作者锁定和受保护的正文不会被修改。只改一两条时，直接在“资料”页编辑更快。',
+            '世界书较大时，一次发送会分成多次请求读取；分页、重试或模型思考可能使实际请求略多于估算。',
+            '对话内容只在本次打开期间保留，刷新后清空；已保存的修改不受影响。',
+        ]) list.append(h('li', '', text));
+        notes.append(list);
+        const foot = h('div', 'dwm-chat-foot');
+        if (waiting) foot.append(h('p', 'dwm-muted dwm-hint', waiting));
+        foot.append(meta, notes);
+        page.append(composer, foot);
+        parent.append(page);
+    }
+    /** The newest save or undo receipt whose proposal is no longer in the conversation (e.g. after a reload). */
+    function latestReceipt(chat) {
+        const shown = new Set(chat.messages.map(m => m.proposal?.id).filter(Boolean));
+        return (chat.receipts ?? []).filter(r => r?.proposalId && !shown.has(r.proposalId))
+            .reduce((last, r) => !last || String(r.at ?? '') >= String(last.at ?? '') ? r : last, null);
+    }
+    function receiptCard(receipt, view) {
+        const box = h('div', `dwm-chat-receipt dwm-proposal-${receipt.state === 'undone' ? 'undone' : 'saved'}`), undo = view.entryUndo;
+        const when = lazyClock(receipt.at), count = Number(receipt.count) || 0;
+        box.append(h('p', '', `上一次对话修改${when ? `（${when}）` : ''}保存了 ${countOf(count)} 处改动${receipt.state === 'undone' ? '，之后已撤销' : ''}。`));
+        if (receipt.state !== 'undone' && undo?.kind === 'dialog' && undo.id === receipt.undoId) {
+            if (undo.canUndo) box.append(row(button('撤销这次修改', () => call(() => controller.manual({ type: 'entry-change-undo', undoId: undo.id, confirmed: true, expectedSaveId: undo.saveId, expectedRevision: undo.revision })
+                .catch(error => { throw new Error(chatFailureText(error)); }), '已撤销这次修改'), { ghost: true, key: `receipt-undo-${receipt.proposalId}`, disabled: Boolean(view.activity) })));
+            else box.append(h('p', 'dwm-muted dwm-hint', '相关资料之后又有变化，这次修改已经不能撤销。'));
+        }
+        return box;
+    }
+    function chatMessage(message, view) {
+        const el = h('div', `dwm-chat-msg dwm-chat-${message.role === 'user' ? 'user' : 'assistant'}`);
+        if (message.text) el.append(h('p', '', message.text));
+        else if (message.role !== 'user' && !message.proposal) el.append(h('p', 'dwm-muted', '辅助模型没有给出回复或改动。'));
+        if (message.proposal) el.append(proposalCard(message.proposal, view));
+        return el;
+    }
+    const inventoryItem = (view, change) => change.op === 'addItem' ? change.after : change.op === 'dropItem' ? change.before
+        : scopeItems(view.save?.data ?? {}, change.scopeId ?? 'global')[change.index];
+    /** Changes name their place; summary and inventory changes carry no title of their own. */
+    function changeTitle(change, view) {
+        const scope = change.scopeId && change.scopeId !== 'global' ? `（独立范围 · ${change.scopeId}）` : '';
+        if (change.kind === 'summary') return `故事脉络${scope}`;
+        if (change.kind === 'inventory') {
+            const name = inventoryItem(view, change)?.name || change.title || '未命名物品';
+            return (change.op === 'addItem' ? `新增物品「${name}」` : change.op === 'dropItem' ? `删除物品「${name}」` : `物品「${name}」的${change.part === 'name' ? '名称' : '说明'}`) + scope;
+        }
+        return change.title || view.save?.data?.entries?.[change.target]?.title
+            || ({ create: '新增条目', addItem: '新增物品', dropItem: '删除物品', delete: '删除条目' })[change.kind] || '一处修改';
+    }
+    function proposalCard(data, view) {
+        const card = h('section', `dwm-chat-proposal dwm-proposal-${data.state}`);
+        const excluded = chatExcluded.get(data.id) ?? new Set(); chatExcluded.set(data.id, excluded);
+        // Undo state comes from the backend (proposal.state, or a receipt); page memory only stands in for an older backend.
+        const receipts = view.memoryChat?.receipts;
+        const undone = data.state === 'undone' || (Array.isArray(receipts) ? receipts.some(r => r.proposalId === data.id && r.state === 'undone') : chatUndone.has(data.id));
+        const changes = data.changes ?? [], open = data.state === 'open', saved = data.state === 'saved' || data.state === 'undone';
+        const usable = changes.filter(c => !c.refused), refused = changes.filter(c => c.refused);
+        const applied = new Set(data.appliedIds ?? usable.map(c => c.id));
+        const chosen = open ? usable.filter(c => !excluded.has(c.id)) : usable.filter(c => applied.has(c.id));
+        const title = saved ? undone ? '已撤销这次修改' : `已保存 ${chosen.length} 处修改` : data.state === 'dropped' ? '已放弃这个方案'
+            : data.state === 'stale' ? '方案已过期' : usable.length ? `修改方案：共 ${usable.length} 处` : '没有可以保存的改动';
+        card.append(h('h4', '', title));
+        if (data.partial) {
+            // D9 补充: the request counts and why it stopped. Without them, the share of 段资料 read.
+            const progress = data.requestProgress, reason = data.partialReason ?? progress?.reason;
+            const requests = Number(progress?.totalRequests) > 0 ? progress : null;
+            let part;
+            if (requests) {
+                const failed = Number(requests.failedRequests) || 0;
+                part = `辅助模型中途未能完成${reason ? `（${dialogStopText(reason)}）` : ''}，只处理了整本世界书的一部分：已完成 ${countOf(Number(requests.completedRequests) || 0)} / ${countOf(requests.totalRequests)} 次请求${failed ? `，其中 ${countOf(failed)} 次未成功` : ''}。`;
+            } else {
+                const total = Number(data.total) || 0, done = Math.min(Number(data.completed) || 0, total), percent = total ? Math.floor(done / total * 100) : 0;
+                part = `辅助模型中途未能完成${reason ? `（${dialogStopText(reason)}）` : ''}，只处理了整本世界书的一部分（已读取约 ${percent}%，${countOf(done)} / ${countOf(total)} 段资料）。`;
+            }
+            card.append(h('p', open ? 'dwm-warning' : 'dwm-muted', open ? `${part}下面的改动只涉及已读取的部分，需要核对后手动保存；“直接保存”不适用于未完成的方案。` : part));
+        }
+        if (data.state === 'stale') card.append(h('p', 'dwm-warning', '生成方案之后，相关资料又被修改过。可以按最新资料重新生成。'));
+        for (const [kind, name] of CHANGE_GROUPS) {
+            const items = usable.filter(c => c.kind === kind); if (!items.length) continue;
+            const group = h('div', 'dwm-change-group'), groupHead = h('div', 'dwm-change-group-head');
+            groupHead.append(h('strong', '', `${name} · ${items.length}`));
+            if (open && items.length > 1) {
+                const all = items.every(c => !excluded.has(c.id));
+                groupHead.append(button(all ? '全不选' : '全选', () => { for (const c of items) { if (all) excluded.add(c.id); else excluded.delete(c.id); } render(); }, { navigation: true, ghost: true, className: 'dwm-link-button', key: `group-${data.id}-${kind}` }));
+            }
+            group.append(groupHead);
+            const key = `${data.id}-${kind}`, limit = chatShown.has(key) ? items.length : 6;
+            const list = h('ul', 'dwm-change-list');
+            for (const change of items.slice(0, limit)) list.append(changeRow(data, change, excluded, undone ? null : applied, view));
+            group.append(list);
+            if (items.length > limit) group.append(button(`再显示 ${items.length - limit} 处`, () => { chatShown.add(key); render(); }, { navigation: true, ghost: true, className: 'dwm-link-button', key: `more-${key}` }));
+            card.append(group);
+        }
+        if (refused.length) {
+            const group = details(`未采用 · ${refused.length}`, `refused-${data.id}`, 'dwm-disclosure dwm-inline-disclosure');
+            const list = h('ul', 'dwm-change-list');
+            for (const change of refused) { const li = h('li', 'dwm-change dwm-change-refused'); li.append(h('strong', '', changeTitle(change, view)), h('span', 'dwm-muted', `：${refusalText(change.reason)}`)); list.append(li); }
+            group.append(list); card.append(group);
+        }
+        const undo = view.entryUndo;
+        if (open) {
+            card.append(row(button('放弃这个方案', () => call(() => controller.memoryChat({ type: 'drop', proposalId: data.id }).catch(error => { throw new Error(chatFailureText(error)); }), '已放弃这个方案'), { ghost: true, key: `drop-${data.id}` }),
+                button(chosen.length === usable.length ? `确认保存 ${usable.length} 处` : `保存选中的 ${chosen.length} 处`, () => call(() => controller.memoryChat({ type: 'apply', proposalId: data.id, changeIds: chosen.map(c => c.id) })
+                    .catch(error => { throw new Error(chatFailureText(error)); }), '已保存，可以撤销'), { primary: true, key: `apply-${data.id}`, disabled: !chosen.length || Boolean(view.activity) })));
+        } else if (data.state === 'stale') {
+            card.append(row(button('按最新资料重新生成', () => runChat(() => controller.memoryChat({ type: 'regenerate', proposalId: data.id }), { text: null, count: 0 }),
+                { key: `regen-${data.id}`, disabled: Boolean(view.activity) || Boolean(view.sourceChanges?.rebound || view.sourceChanges?.changed) })));
+        } else if (data.state === 'saved' && !undone && undo?.kind === 'dialog' && undo.id === data.undoId) {
+            if (undo.canUndo) card.append(row(button('撤销这次修改', () => call(async () => {
+                const result = await controller.manual({ type: 'entry-change-undo', undoId: undo.id, confirmed: true, expectedSaveId: undo.saveId, expectedRevision: undo.revision })
+                    .catch(error => { throw new Error(chatFailureText(error)); });
+                chatUndone.add(data.id); return result;
+            }, '已撤销这次修改'), { ghost: true, key: `undo-${data.id}`, disabled: Boolean(view.activity) })));
+            else card.append(h('p', 'dwm-muted dwm-hint', '相关资料之后又有变化，这次修改已经不能撤销。'));
+        } else if (data.state === 'saved' && !undone) card.append(h('p', 'dwm-muted dwm-hint', '之后又有新的修改，只能撤销最近一次。'));
+        return card;
+    }
+    const OCCURRENCE_CONTEXT = 16;
+    /** The text a replacement's offset points into, when the panel can read it. */
+    function replacedText(view, change) {
+        const data = view.save?.data ?? {}, entry = data.entries?.[change.target];
+        if (change.kind === 'update' && entry) return change.field === 'segment' ? entry.segments?.find(s => s.id === change.segmentId)?.text : entry[change.field];
+        if (change.kind === 'summary') return !change.scopeId || change.scopeId === 'global' ? data.summary : data.scopeSummaries?.[change.scopeId];
+        if (change.kind === 'inventory' && change.part) return scopeItems(data, change.scopeId ?? 'global')[change.index]?.[change.part];
+        return null;
+    }
+    /** Among replacements of the same text in the same field, which one this is, with a little of the text around it. */
+    function occurrenceOf(data, change, view) {
+        if (change.op !== 'replace' || !Number.isFinite(change.offset)) return null;
+        const key = c => JSON.stringify([c.kind, c.target, c.scopeId, c.field, c.segmentId, c.index, c.part, c.before]), own = key(change);
+        const same = (data.changes ?? []).filter(c => !c.refused && c.op === 'replace' && Number.isFinite(c.offset) && key(c) === own).sort((a, b) => a.offset - b.offset);
+        if (same.length < 2) return null;
+        const text = replacedText(view, change), before = change.before ?? '', start = change.offset, end = start + before.length;
+        let context = null;
+        if (typeof text === 'string' && text.slice(start, end) === before) {
+            const lead = `${start > OCCURRENCE_CONTEXT ? '…' : ''}${text.slice(Math.max(0, start - OCCURRENCE_CONTEXT), start)}`;
+            const tail = `${text.slice(end, end + OCCURRENCE_CONTEXT)}${end + OCCURRENCE_CONTEXT < text.length ? '…' : ''}`;
+            context = { before: lead + before + tail, after: lead + (change.after ?? '') + tail };
+        }
+        return { index: same.indexOf(change) + 1, count: same.length, context };
+    }
+    function changeRow(data, change, excluded, applied, view) {
+        // One line per change: tick box + title; the title opens the diff, with 在资料中查看 inside it.
+        const open = data.state === 'open', skipped = !open && Boolean(applied) && !applied.has(change.id), name = changeTitle(change, view);
+        const li = h('li', `dwm-change ${skipped ? 'dwm-change-refused' : ''}`);
+        if (open) {
+            const check = focusKey(h('input'), `change-${data.id}-${change.id}`); check.type = 'checkbox'; check.checked = !excluded.has(change.id);
+            check.setAttribute('aria-label', `采用：${name}`);
+            check.addEventListener('change', () => { if (check.checked) excluded.delete(change.id); else excluded.add(change.id); render(); });
+            li.append(check);
+        }
+        const body = details(skipped ? `没有保存：${name}` : name, `change-${data.id}-${change.id}`, 'dwm-disclosure dwm-change-body');
+        const summary = body.children[0];
+        if (change.kind === 'update' && FIELD_NAMES[change.field]) summary.append(h('span', 'dwm-muted', FIELD_NAMES[change.field]));
+        // One “全部替换” is split into one change per occurrence (ee5af55); number them so each can be ticked on its own.
+        const place = occurrenceOf(data, change, view);
+        if (place) summary.append(h('span', 'dwm-muted', `第 ${place.index} 处（共 ${place.count} 处）`));
+        const item = change.kind === 'inventory' && change.op !== 'replace' ? inventoryItem(view, change) : null;
+        // A replacement carries only the sentence it changes; the diff shows that sentence.
+        if (item) body.append(prose(item.description, '（没有说明）'));
+        else if (place?.context) body.append(inlineDiff(diffText(place.context.before, place.context.after), ['删除', '新增']));
+        else if (['update', 'summary', 'inventory'].includes(change.kind)) body.append(change.before ? inlineDiff(diffText(change.before, change.after ?? ''), ['删除', '新增']) : prose(change.after, '（清空）'));
+        else body.append(prose(change.kind === 'delete' ? change.before : change.after));
+        if (change.target && view.save?.data?.entries?.[change.target]) body.append(button('在资料中查看', () => openEntry(change.target), { navigation: true, ghost: true, className: 'dwm-link-button', key: `goto-${data.id}-${change.id}` }));
+        li.append(body);
+        return li;
+    }
+
     const INVENTORY_REASONS = { disabled: '物品记录已关闭，打开后才能编辑。', 'catch-up': '物品正在恢复补记，完成后才能编辑。', busy: '后台正在处理，完成后再保存。',
         uninitialized: '存档还没有建立记忆。', 'no-undo': '没有可以撤销的物品编辑。', changed: '物品清单在你编辑时已有变化，请核对后再保存。' };
     const inventoryState = scopeId => controller.inventoryEditState?.(scopeId) ?? { scopeId, canEdit: false, canUndo: false, reason: 'uninitialized', saveId: null, revision: null, undoCommitId: null };
     const inventoryFailure = error => error?.dwmInventoryEdit ? new Error(INVENTORY_REASONS[error.dwmInventoryEdit] ?? '物品未能保存，请稍后重试。') : error;
     const scopeItems = (data, scopeId) => (scopeId === 'global' ? data.inventory : data.scopeInventories?.[scopeId]) ?? [];
     const plainList = items => JSON.stringify((items ?? []).map(({ name, description }) => ({ name: name ?? '', description: description ?? '' })));
+    /* ---------- 换书迁移（1.2.0） ---------- */
+    /** Read-only comparison of the old and new book; no model call. */
+    function openMigration() {
+        call(async () => {
+            const view = controller.view();
+            const plan = await controller.previewBookMigration().catch(error => { throw new Error(migrationFailure(error)); });
+            migration = { ...plan, chatId: view.chatId, saveId: view.save?.id }; migrationChoices = new Map(); migrationResult = null; migrationIssue = ''; dialog = 'migration';
+            return { executed: true, message: '已读取两本世界书' };
+        });
+    }
+    function applyMigration(plan, decisions) {
+        // The dialog closes at once; progress shows in the state bar and the banner, and the window stays readable meanwhile.
+        const choices = migrationChoices;
+        migration = null; migrationChoices = new Map(); dialog = null; migrationIssue = '';
+        call(async () => {
+            const result = await controller.applyBookMigration({ planId: plan.planId, decisions })
+                .catch(error => {
+                    if (error?.dwmCancelled || error?.dwmYielded) throw error;
+                    // Nothing started: reopen the same comparison with the player's choices so 确认同步 can simply be pressed again.
+                    if (migrationCode(error) === 'busy' && !dialog) {
+                        migration = plan; migrationChoices = choices; migrationIssue = MIGRATION_BUSY_KEPT; dialog = 'migration';
+                        return { executed: false, reason: '' };
+                    }
+                    throw new Error(migrationFailure(error));
+                });
+            if (result?.executed === false) return result;
+            migrationResult = { chatId: plan.chatId, text: migrationSummary(result, plan.newBook) };
+            return { executed: true, message: `已迁移到《${plan.newBook}》` };
+        });
+    }
+    function renderMigration(box, view, close) {
+        const data = migration, changes = view.sourceChanges ?? {};
+        const oldBook = data.oldBook ?? changes.previousBook ?? '原世界书', newBook = data.newBook ?? changes.currentBook ?? '新世界书';
+        // Each choice rerenders the dialog; keep its scroll position.
+        box.classList.add('dwm-modal-wide'); box.setAttribute('aria-label', '对照新旧世界书'); box.dataset.scroll = 'migration-dialog';
+        box.append(h('h3', '', '对照新旧世界书'),
+            h('p', 'dwm-muted', `《${oldBook}》→《${newBook}》。按条目编号和标题对照，这一步不调用模型。确认后只同步有变化的条目，已有的剧情记忆保留；也可以改为备份后整本重新扫描。`));
+        // The plan belongs to one chat and one binding; once either moves on, only a new comparison is valid.
+        const stale = !changes.rebound || (changes.currentBook && changes.currentBook !== data.newBook) || view.chatId !== data.chatId || view.save?.id !== data.saveId;
+        const removedDefault = item => item.storyChanged ? 'keep' : 'delete';
+        const unsureDefault = item => item.suggested ?? 'different';
+        const choice = (item, fallback) => migrationChoices.get(item.key) ?? fallback;
+        const same = data.unsure.filter(item => choice(item, unsureDefault(item)) === 'same'), different = data.unsure.filter(item => !same.includes(item));
+        // Counted as the backend applies them: an unsure row taken as different is a new entry, and its old entry is dropped or, if the story changed it, kept.
+        const updated = data.changed.length + same.length, added = data.added.length + different.length;
+        const dropped = data.removed.filter(item => choice(item, removedDefault(item)) === 'delete');
+        const removed = dropped.length + different.filter(item => !item.storyChanged).length;
+        const kept = data.removed.length - dropped.length + different.filter(item => item.storyChanged).length;
+        const stats = h('div', 'dwm-migration-stats');
+        for (const [label, count, warn] of [['内容相同', data.same.length], ['有改动', data.changed.length], ['新书新增', data.added.length], ['新书已删除', data.removed.length], ['需要确认', data.unsure.length, data.unsure.length > 0]]) {
+            const cell = h('div', `dwm-migration-stat ${warn ? 'dwm-stat-warn' : ''}`); cell.append(h('strong', '', String(count)), h('span', '', label)); stats.append(cell);
+        }
+        box.append(stats);
+        const LIST_LIMIT = 200;
+        const section = (title, key, items, renderItem, { open = false, limit = Infinity } = {}) => {
+            if (!items.length) return;
+            const block = details(`${title}（${items.length}）`, `migration-${key}`);
+            if (open && !expanded.has(`migration-${key}-seen`)) { block.open = true; expanded.add(`migration-${key}`); expanded.add(`migration-${key}-seen`); }
+            const list = h('ul', 'dwm-migration-list'); for (const item of items.slice(0, limit)) list.append(renderItem(item));
+            if (items.length > limit) list.append(h('li', 'dwm-migration-item dwm-muted', `另有 ${items.length - limit} 条未列出`));
+            block.append(list); box.append(block);
+        };
+        const plain = item => { const li = h('li', 'dwm-migration-item'); li.append(h('span', '', item.title)); return li; };
+        section('需要确认：编号相同、标题不同', 'unsure', data.unsure, item => {
+            const li = h('li', 'dwm-migration-item'), picked = choice(item, unsureDefault(item));
+            li.append(h('span', '', `「${item.oldTitle}」→「${item.newTitle}」`),
+                segments([['same', '同一条'], ['different', '当作不同条目']], picked, value => { migrationChoices.set(item.key, value); render(); }, { key: `migrate-${item.key}`, small: true, label: `「${item.oldTitle}」的处理方式`, disabled: stale }),
+                h('span', 'dwm-muted', Number.isFinite(item.similarity) ? `正文相似度 ${Math.round(item.similarity * 100)}%，默认${item.suggested === 'same' ? '按同一条处理' : '当作不同条目'}，请核对` : '无法比较正文，默认当作不同条目，请核对'));
+            if (picked === 'different') li.append(h('span', 'dwm-muted', item.storyChanged ? '当作不同条目时，新条目按新增处理；旧条目剧情中改过，保留为独立资料' : '当作不同条目时，新条目按新增处理，旧条目随之删除'));
+            return li;
+        }, { open: true });
+        section('有改动', 'changed', data.changed, item => {
+            const li = plain(item);
+            if (item.storyChanged) li.append(h('span', 'dwm-muted', '剧情中改过，会与新原文合并；合并不了的标为“待决定”'));
+            return li;
+        }, { limit: LIST_LIMIT });
+        section('新书新增', 'added', data.added, plain, { limit: LIST_LIMIT });
+        section('新书已删除', 'removed', data.removed, item => {
+            const li = plain(item);
+            li.append(segments([['delete', '随新书删除'], ['keep', '保留']], choice(item, removedDefault(item)), value => { migrationChoices.set(item.key, value); render(); }, { key: `migrate-${item.key}`, small: true, label: `「${item.title}」的处理方式`, disabled: stale }));
+            if (item.storyChanged) li.append(h('span', 'dwm-muted', '剧情中改过，默认保留为独立资料'));
+            return li;
+        }, { open: data.removed.some(item => item.storyChanged) });
+        section('内容相同', 'same', data.same, plain, { limit: LIST_LIMIT });
+        if (stale) { const warn = h('p', 'dwm-warning', '对照之后，世界书或聊天已有变化，这次对照已失效。请重新对照。'); warn.setAttribute('role', 'alert'); box.append(warn); }
+        else if (migrationIssue) { const warn = h('p', 'dwm-warning', migrationIssue); warn.setAttribute('role', 'alert'); box.append(warn); }
+        else box.append(h('p', 'dwm-notice', `确认后：更新 ${updated} 条、新增 ${added} 条、删除 ${removed} 条${kept ? `、保留 ${kept} 条` : ''}。只有新增和正文有改动的条目会调用辅助模型（至多 ${updated + added} 条）；故事脉络、事件、物品和你的手动修改都保留。`));
+        const foot = h('div', 'dwm-modal-foot');
+        foot.append(button('取消', () => { migration = null; migrationChoices = new Map(); migrationIssue = ''; close(); }, { navigation: true, ghost: true, key: 'migration-cancel' }),
+            button('改为整本重新扫描…', () => { migration = null; migrationChoices = new Map(); migrationIssue = ''; dialog = null; settingsNav = 'advanced'; navigate('settings'); }, { navigation: true, ghost: true, key: 'migration-rescan' }),
+            stale ? button('重新对照', () => openMigration(), { primary: true, key: 'migration-reopen', disabled: Boolean(view.activity) || !changes.rebound })
+                : button('确认同步', () => applyMigration(data, Object.fromEntries([...data.unsure.map(item => [item.key, choice(item, unsureDefault(item))]), ...data.removed.map(item => [item.key, choice(item, removedDefault(item))])])),
+                    { primary: true, key: 'migration-apply', disabled: Boolean(view.activity) }));
+        box.append(foot);
+    }
+
     function renderInventory(parent, view) {
         const page = h('div', 'dwm-page');
         const enabled = view.save.data.inventoryEnabled, catchUp = Boolean(view.save.inventoryNeedsCatchUp);
@@ -1468,6 +2014,8 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
                 background(() => controller.setLazyMode(true));
             }, { primary: true }));
             box.append(foot);
+        } else if (dialog === 'migration' && migration) {
+            renderMigration(box, view, close);
         } else if (dialog === 'delete-entry') {
             const targets = deleteIds.map(id => view.save?.data.entries[id]).filter(Boolean);
             box.setAttribute('aria-label', '删除资料');
@@ -2018,28 +2566,121 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
         }
         page.append(list);
     }
+    /**
+     * D42: where the selected SillyTavern connection stands. `selected` comes from the backend's own check;
+     * the list tells a changed profile (same native id, new reference) from a deleted one. The backend's
+     * `comparison` keeps the last confirmed values across reloads; only an older backend without it falls
+     * back to what this page itself saw.
+     */
+    function hostSelection(host) {
+        const ref = host?.selectedId ?? null, nativeId = hostNativeId(ref), rows = host?.available ? host.profiles ?? [] : [];
+        const current = rows.find(r => r.available && r.profileId === ref), same = rows.find(r => r.id === nativeId) ?? null;
+        const backend = Boolean(host) && host.comparison !== undefined;
+        const comparison = backend ? host.comparison ?? null : null;
+        const checked = host?.selected ?? null, before = backend ? comparison?.before ?? null : hostSeen.get(ref) ?? null;
+        if (checked?.available || (!checked && current)) return { state: 'ok', ref, row: checked?.available ? { ...current, ...checked } : current, before, comparison, backend };
+        const reason = checked?.reason ?? comparison?.reason ?? (!host || host.reason === 'not-loaded' ? 'not-loaded' : !host.available ? host.reason
+            : same ? (same.available ? 'changed' : same.reason ?? 'invalid-profile') : 'deleted');
+        const state = reason === 'not-loaded' ? 'loading' : reason === 'changed' ? 'changed' : reason === 'deleted' ? 'deleted' : 'unavailable';
+        return { state, reason, ref, row: same, before, comparison, backend, name: same?.name ?? comparison?.after?.name ?? before?.name ?? '' };
+    }
+    /** The backend confirm path (D42 follow-up); an older backend re-selects the new reference directly. */
+    function confirmHostChange(host, fallbackProfileId) {
+        const target = host?.comparison?.confirmProfileId ?? fallbackProfileId;
+        const run = host?.comparison !== undefined && typeof controller.confirmHostConnectionChange === 'function'
+            ? controller.confirmHostConnectionChange({ selectedId: host.selectedId, profileId: target })
+            : controller.updateConnection({ mode: 'host-profile', profileId: target });
+        return Promise.resolve(run).catch(error => { if (hostProfileCode(error) === 'changed') throw new Error(HOST_CONFIRM_STALE); throw error; });
+    }
+    function renderHostConnection(selection, running, host) {
+        const box = h('div', 'dwm-group dwm-host-connection');
+        const { state, row: current, before } = selection, after = selection.comparison?.after ?? null;
+        const name = current?.name ?? after?.name ?? before?.name ?? '';
+        if (state === 'loading') { box.append(h('p', 'dwm-muted', '正在读取酒馆里保存的连接…')); return box; }
+        if (state === 'deleted') {
+            const warn = h('div', 'dwm-banner dwm-banner-warn');
+            warn.append(h('p', '', `所选的酒馆连接${name ? `“${name}”` : ''}已在酒馆中删除。鱼忆的辅助任务已暂停，请重新选择连接。`));
+            box.append(warn); return box;
+        }
+        if (state === 'changed') {
+            const warn = h('div', 'dwm-banner dwm-banner-warn');
+            // Old and new values come from the backend; a page-local guess is used only without its comparison.
+            const changes = selection.backend ? hostChanges(selection.comparison)
+                : hostChanges(before && current ? { before, after: current, changedFields: ['provider', 'model', 'destinationHost', 'address'].filter(key => before[key] !== current[key]) } : null);
+            warn.append(h('p', '', `酒馆连接“${name}”的设置已在酒馆中修改${changes?.length ? `：${hostChangeText(changes)}` : ''}。确认前，鱼忆暂停使用这套连接。`));
+            if (changes && !changes.length) warn.append(h('p', 'dwm-muted', HOST_HIDDEN_CHANGE));
+            if (!changes) warn.append(h('p', 'dwm-muted', '修改前的设置无法读取，请核对下方的当前设置后再确认。'));
+            const target = selection.backend ? selection.comparison?.confirmProfileId : current?.available ? current.profileId : null;
+            if (selection.backend && !target) warn.append(h('p', 'dwm-muted', '当前设置暂时无法确认，请稍后重试，或重新选择连接。'));
+            warn.append(row(button('确认继续使用', () => call(() => confirmHostChange(host, target), `已确认，继续使用酒馆连接“${name}”`),
+                { primary: true, disabled: running || !target, key: 'host-confirm' })));
+            box.append(warn);
+        }
+        if (state === 'unavailable') {
+            const warn = h('div', 'dwm-banner dwm-banner-warn');
+            warn.append(h('p', '', `酒馆连接${name ? `“${name}”` : ''}暂时无法使用，鱼忆的辅助任务已暂停。`), h('p', 'dwm-muted', hostProfileText(selection.reason)));
+            box.append(warn);
+        }
+        const shown = state === 'changed' && after ? { ...current, ...after } : current ?? after ?? before;
+        if (!shown) return box;
+        const facts = h('dl', 'dwm-facts');
+        for (const [label, value] of [['名称', shown.name], ['服务商', hostProvider(shown.provider)], ['模型', shown.model], ['地址', hostAddress(shown)]]) facts.append(h('dt', '', label), h('dd', '', value || '未提供'));
+        box.append(facts,
+            h('p', 'dwm-muted', '鱼忆固定使用这套连接，不随正文切换连接而改变。请求经酒馆后台发出，密钥保留在酒馆中，鱼忆不读取也不保存。'),
+            h('p', 'dwm-muted', '如需修改地址、模型或密钥，请在酒馆的连接管理中编辑这套连接。'));
+        return box;
+    }
     function renderConnection(page, view) {
         if (view.connectionMode === 'test') { page.append(h('p', 'dwm-notice', '演示模式：当前使用模拟模型，没有真实 API 请求。')); return; }
         const profiles = view.connectionProfiles ?? [], active = profiles.find(p => p.active);
-        const live = view.connectionMode === 'compatible' ? (active ? `profile:${active.name}` : 'current') : 'raw';
+        // D42: SillyTavern's saved connections, listed after 沿用酒馆连接. Only with a backend that offers them.
+        const hostApi = typeof controller.refreshHostConnections === 'function';
+        if (hostApi && !hostRefreshed) { hostRefreshed = true; Promise.resolve().then(() => controller.refreshHostConnections()).catch(() => { /* The view keeps the reason. */ }); }
+        const host = hostApi ? view.hostConnections ?? null : null, hostMode = view.connectionMode === 'host-profile';
+        const hostRows = host?.available ? host.profiles ?? [] : [];
+        // Page-local memory only for a backend without `comparison` (before the D42 follow-up).
+        if (host && host.comparison === undefined) for (const r of [...hostRows, host?.selected]) if (r?.available && r.profileId) hostSeen.set(r.profileId, r);
+        const selection = hostMode ? hostSelection(host) : null;
+        const live = hostMode ? `host:${selection.ref ?? ''}` : view.connectionMode === 'compatible' ? (active ? `profile:${active.name}` : 'current') : 'raw';
         const choice = connectionChoice ?? live;
         const running = Boolean(view.activity);
-        const options = [['raw', '沿用酒馆连接'], ...(live === 'current' ? [['current', `单独接口 · ${view.connectionPersist?.pendingName ?? view.connection?.model ?? '未命名'}${view.connectionPersist?.state === 'failed' ? '（未保存）' : ''}`]] : []),
+        const selectedNative = hostMode ? hostNativeId(selection.ref) : null;
+        const hostOptions = hostRows.map(r => {
+            if (hostMode && selection.state !== 'ok' && r.id === selectedNative) return [live, `酒馆连接：${r.name}（${selection.state === 'changed' ? '设置已变化，待确认' : '不可用'}）`];
+            return r.available ? [`host:${r.profileId}`, `酒馆连接：${r.name}`] : [`host-unavailable:${r.id}`, `酒馆连接：${r.name}（不可用）`, true];
+        });
+        if (hostMode && !hostOptions.some(([value]) => value === live)) hostOptions.unshift([live, `酒馆连接：${selection.name || selection.row?.name || '已删除的连接'}${selection.state === 'ok' ? '' : selection.state === 'loading' ? '（读取中）' : '（不可用）'}`]);
+        const options = [['raw', '沿用酒馆连接'], ...hostOptions, ...(live === 'current' ? [['current', `单独接口 · ${view.connectionPersist?.pendingName ?? view.connection?.model ?? '未命名'}${view.connectionPersist?.state === 'failed' ? '（未保存）' : ''}`]] : []),
             ...profiles.map(p => [`profile:${p.name}`, `${p.name} · ${p.model}`]), ['new', '＋ 新建单独接口…']];
         const picker = selectField('当前连接', choice, options, value => {
             profileNameDraft = '';
             if (value === 'raw') { connectionChoice = null; call(() => controller.updateConnection({ mode: 'raw' }), '已改为沿用酒馆连接'); return; }
             if (value.startsWith('profile:')) { connectionChoice = null; call(() => controller.useConnectionProfile(value.slice(8))); return; }
+            if (value.startsWith('host-unavailable:')) { render(); return; }
+            if (value.startsWith('host:') && value !== live) {
+                const target = hostRows.find(r => `host:${r.profileId}` === value);
+                connectionChoice = null; call(() => controller.updateConnection({ mode: 'host-profile', profileId: value.slice(5) }), `已改为使用酒馆连接“${target?.name ?? ''}”`); return;
+            }
             connectionChoice = value === live ? null : value; render();
         }, 'connection-choice');
         picker.input.disabled = busy || running; picker.input.setAttribute('aria-label', '当前连接');
         page.append(group(setting('当前连接', picker.input, { description: '用于扫描、选材与整理' })));
+        if (host && !host.available && !(hostMode && selection.reason === host.reason)) page.append(h('p', 'dwm-muted', host.reason === 'not-loaded' ? '正在读取酒馆里保存的连接…'
+            : hostProfileText(host.reason ?? 'unsupported-host')));
+        const unusable = hostRows.filter(r => !r.available && r.id !== selectedNative);
+        if (unusable.length) {
+            const list = details(`有 ${unusable.length} 套酒馆连接无法使用`, 'host-unusable', 'dwm-disclosure dwm-inline-disclosure'), items = h('ul', 'dwm-change-list');
+            for (const r of unusable) { const li = h('li', 'dwm-change'); li.append(h('strong', '', r.name || '未命名连接'), h('span', 'dwm-muted', `：${hostProfileText(r.reason ?? 'invalid-profile')}`)); items.append(li); }
+            list.append(items); page.append(list);
+        }
         if (running) page.append(h('p', 'dwm-muted', '任务正在运行，切换连接前请先停止或等它完成。'));
         page.append(group(toggle('流式响应', Boolean(view.settings?.auxiliaryStream), '对所有辅助连接生效；完整接收并校验后才提交结果。',
             value => call(() => controller.updateSettings({ auxiliaryStream: value })), running)));
         const persistence = view.connectionPersist;
-        const status = h('div', 'dwm-group');
-        status.append(h('p', '', `正在使用：${view.connectionMode === 'compatible' ? active?.name ?? persistence?.pendingName ?? view.connection?.model ?? '单独接口' : '沿用酒馆连接'}`),
+        const status = h('div', 'dwm-group dwm-group-text');
+        const using = hostMode ? `酒馆连接：${selection.row?.name ?? selection.before?.name ?? '已删除的连接'}${['ok', 'loading'].includes(selection.state) ? '' : '（已暂停）'}`
+            : view.connectionMode === 'compatible' ? active?.name ?? persistence?.pendingName ?? view.connection?.model ?? '单独接口' : '沿用酒馆连接';
+        status.append(h('p', '', `正在使用：${using}`),
             h('p', '', `保存：${persistence?.state === 'failed' ? '本机保存未完成' : '已保存到本机'}`),
             h('p', 'dwm-muted', `最近一次：${view.connectionLastRequest ? view.connectionLastRequest.ok ? '辅助任务完成' : '辅助任务未完成' : '尚无辅助任务记录'}`));
         if (persistence?.state === 'failed') {
@@ -2057,7 +2698,12 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
             status.append(failure);
         }
         page.append(status);
-        if (choice === 'raw') { page.append(h('p', 'dwm-muted', '沿用酒馆当前连接。需要独立配置时，选择“新建单独接口”。')); return; }
+        if (choice === 'raw') {
+            page.append(h('p', 'dwm-muted', host?.available ? '沿用酒馆当前连接，随正文一起切换。希望鱼忆固定使用另一套连接时，可在酒馆的连接管理中保存后在此选择，或选择“新建单独接口”。'
+                : '沿用酒馆当前连接。需要独立配置时，选择“新建单独接口”。'));
+            return;
+        }
+        if (choice.startsWith('host:')) { page.append(renderHostConnection(selection ?? { state: 'loading' }, running, host)); return; }
         const editingName = choice.startsWith('profile:') ? choice.slice(8) : '';
         const creating = choice === 'new';
         // Refill the form whenever the connection it shows changes, never while typing
@@ -2210,7 +2856,7 @@ export function mountPanel(container, controller, { exportProblem, statusSlot = 
     render();
     return { render, destroy() {
         if (destroyed) return;
-        destroyed = true; if (connectionDownload) connectionDownload.api.revokeObjectURL(connectionDownload.url); clearTransferDownload(); clearLazyDownload(); unsubscribe(); traceViewer.destroy(); promptPreview.destroy(); activityIndicator.destroy();
+        destroyed = true; clearTimeout(chatEstimateTimer); if (connectionDownload) connectionDownload.api.revokeObjectURL(connectionDownload.url); clearTransferDownload(); clearLazyDownload(); unsubscribe(); traceViewer.destroy(); promptPreview.destroy(); activityIndicator.destroy();
         container.removeEventListener('compositionstart', onCompositionStart); container.removeEventListener('compositionend', onCompositionEnd); container.removeEventListener('keydown', onKeydown);
         container.replaceChildren(); statusSlot?.replaceChildren(); if (titleSlot) titleSlot.textContent = '';
     } };

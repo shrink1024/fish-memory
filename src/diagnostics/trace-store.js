@@ -1,5 +1,5 @@
 import { redactDiagnosticSecrets } from './secrets.js';
-const SENSITIVE_KEYS = new Set(['headers', 'header', 'authorization', 'proxyauthorization', 'apikey', 'accesskey', 'secretkey', 'key', 'auth', 'bearer', 'session', 'token', 'accesstoken', 'refreshtoken', 'password', 'passwd', 'secret', 'clientsecret', 'cookie', 'setcookie', 'credentials', 'customincludebody', 'customexcludebody']);
+const SENSITIVE_KEYS = new Set(['secretid', 'headers', 'header', 'authorization', 'proxyauthorization', 'apikey', 'accesskey', 'secretkey', 'key', 'auth', 'bearer', 'session', 'token', 'accesstoken', 'refreshtoken', 'password', 'passwd', 'secret', 'clientsecret', 'cookie', 'setcookie', 'credentials', 'customincludebody', 'customexcludebody']);
 const ADDRESS_KEYS = new Set(['url', 'uri', 'endpoint', 'baseurl', 'apiurl', 'apiserver', 'serverurl', 'reverseproxy', 'proxy']);
 const CONTENT_KEYS = new Set(['content', 'text', 'input', 'system', 'prompt', 'arguments', 'responseraw', 'responsebody']);
 const RESERVED_KEYS = new Set(['id', 'startedAt', 'endedAt', 'status', 'truncated', 'truncatedFields']);

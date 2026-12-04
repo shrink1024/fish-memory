@@ -231,13 +231,19 @@ async function mergeLongSource(client, item, signal) {
     const [result]=await mergeSourceBatch(client,[fragment],signal);
     return finish(authored.slice(0,aStart)+result.segments[0].text+authored.slice(aEnd));
 }
-export async function mergeSourceUpdates(client, items, signal) {
-    if(JSON.stringify(mergeInput(items)).length<=SOURCE_MERGE_INPUT_CHARS)return mergeSourceBatch(client,items,signal);
+export async function mergeSourceUpdates(client, items, signal, onProgress) {
+    onProgress?.(0,items.length);
+    if(JSON.stringify(mergeInput(items)).length<=SOURCE_MERGE_INPUT_CHARS){
+        const result=await mergeSourceBatch(client,items,signal);
+        onProgress?.(result.length,items.length);
+        return result;
+    }
     const result=[];
     for(const item of items){
         if(signal?.aborted)throw signal.reason;
         if(JSON.stringify(mergeInput([item])).length<=SOURCE_MERGE_INPUT_CHARS)result.push(...await mergeSourceBatch(client,[item],signal));
         else result.push(await mergeLongSource(client,item,signal));
+        onProgress?.(result.length,items.length);
     }
     return result;
 }
